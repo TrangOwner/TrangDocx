@@ -1,0 +1,43 @@
+#include "mainwindow.h"
+
+void setupApp(QApplication &app) {
+    app.setApplicationName("trangdocx");
+    app.setOrganizationName("trangdocx");
+    app.setDesktopFileName("trangdocx");
+    // đổi tên từ Trang Văn: mang cài đặt, tệp gần đây, từ đã thêm... của bản cũ sang
+    QSettings now;
+    if (now.allKeys().isEmpty()) {
+        const QSettings before("trangvan", "trangvan");
+        for (const QString &k : before.allKeys()) now.setValue(k, before.value(k));
+    }
+    app.setStyle("Fusion");
+    // Phông Microsoft không có sẵn trên Linux: dùng phông cùng số đo
+    QFont::insertSubstitution("Times New Roman", "Liberation Serif");
+    QFont::insertSubstitution("Arial", "Liberation Sans");
+    QFont::insertSubstitution("Courier New", "Liberation Mono");
+    QFont::insertSubstitution("Calibri", "Carlito");
+    QFont::insertSubstitution("Aptos", "Carlito");
+    QFont::insertSubstitution("Cambria", "Caladea");
+    QFont::insertSubstitution("Consolas", "DejaVu Sans Mono");
+    QFont::insertSubstitution("Cambria Math", "DejaVu Serif");
+    // Phông của Windows chưa cài: chọn phông tĩnh gần bề rộng (phông biến thiên bị Qt tô đậm giả, nhoè chữ)
+    const QStringList families = QFontDatabase::families();
+    const QPair<const char *, const char *> more[] = {{"Georgia", "DejaVu Serif"}, {"Verdana", "DejaVu Sans"}, {"Tahoma", "DejaVu Sans"},
+        {"Segoe UI", "Liberation Sans"}, {"Trebuchet MS", "DejaVu Sans"}, {"Courier", "Liberation Mono"}};
+    for (const auto &m : more)
+        if (!families.contains(m.first)) QFont::insertSubstitution(m.first, m.second);
+    MainWindow::applySavedLanguage();
+}
+
+#ifndef TRANGDOCX_TEST
+int main(int argc, char **argv) {
+    QApplication app(argc, argv);
+    setupApp(app);
+    MainWindow w;
+    w.showMaximized();
+    const QStringList args = app.arguments();
+    if (args.size() > 1) w.openFile(args[1]);
+    else w.showHome();
+    return app.exec();
+}
+#endif

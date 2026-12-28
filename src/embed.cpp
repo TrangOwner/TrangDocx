@@ -1,0 +1,1084 @@
+#include "embed.h"
+#include "xmlparse.h"
+#include "graphic.h"
+#include <QDomDocument>
+#include <QPainter>
+#include <QPainterPath>
+#include <QTextLayout>
+
+namespace {
+
+using Box = Embed;
+
+QDomElement kid(const QDomElement &e, const char *tag) { return e.firstChildElement(QLatin1String(tag)); }
+QString val(const QDomElement &e, const char *fallback = "") { return e.attribute("m:val", e.attribute("w:val", fallback)); }
+
+// ---------- công thức ----------
+struct MathStyle {
+    double size;  // point
+    QColor color = Qt::black;
+    MathStyle script() const { MathStyle s = *this; s.size = qMax(size * 0.7, 5.5); return s; }
+    QFont font(bool italic) const {
+        QFont f("Cambria Math");
+        f.setFamilies({"Cambria Math", "Liberation Serif", "DejaVu Serif", "DejaVu Sans"});
+        f.setPixelSize(qMax(1, qRound(size * K)));
+        f.setItalic(italic);
+        f.setHintingPreference(QFont::PreferNoHinting);
+        return f;
+    }
+    double em() const { return size * K; }
+    double axis() const { return size * K * 0.26; }  // trục giữa của phân số, dấu ngoặc
+};
+
+Box empty() { Box b; b.draw = [](QPainter &, QPointF) {}; return b; }
+
+Box glyphs(const QString &s, const MathStyle &st, bool italic) {
+    if (s.isEmpty()) return empty();
+    const QFont f = st.font(italic);
+    const QFontMetricsF m(f);
+    Box b;
+    b.w = m.horizontalAdvance(s) + (italic ? st.em() * 0.03 : 0);
+    b.asc = st.em() * 0.72;
+    b.desc = st.em() * 0.22;
+    const QColor c = st.color;
+    b.draw = [s, f, c](QPainter &g, QPointF at) { g.setFont(f); g.setPen(c); g.drawText(at, s); };
+    return b;
+}
+
+Box row(const QVector<Box> &items) {
+    Box b;
+    for (const Box &x : items) { b.w += x.w; b.asc = qMax(b.asc, x.asc); b.desc = qMax(b.desc, x.desc); }
+    b.draw = [items](QPainter &g, QPointF at) {
+        for (const Box &x : items) { x.draw(g, at); at.rx() += x.w; }
+    };
+    return b;
+}
+
+// chữ cái in nghiêng, số và dấu đứng; dấu quan hệ, phép tính có khoảng thở hai bên
+Box mathText(QString s, const MathStyle &st, bool plain, bool spaced) {
+    s.replace('-', QChar(0x2212));
+    static const QString ops = QString::fromUtf8("=+−±∓<>≤≥≠≈≡×÷→⇒⇔↔∈∉⊂⊆∪∩·∝");
+    QVector<Box> out;
+    QString part;
+    bool italic = false;
+    auto flush = [&] { if (!part.isEmpty()) out << glyphs(part, st, italic); part.clear(); };
+    auto space = [&](double w) { Box b = empty(); b.w = w; out << b; };
+    for (int i = 0; i < s.size(); i++) {
+        const QChar ch = s[i];
+        if (spaced && ops.contains(ch) && i > 0) {
+            flush();
+            space(st.em() * 0.2);
+            out << glyphs(QString(ch), st, false);
+            space(st.em() * 0.2);
+            continue;
+        }
+        const bool it = !plain && ch.isLetter() && !(ch.unicode() >= 0x391 && ch.unicode() <= 0x3A9);
+        if (it != italic) { flush(); italic = it; }
+        part += ch;
+    }
+    flush();
+    return row(out);
+}
+
+void drawLine(QPainter &g, const QColor &c, double width, QPointF a, QPointF b) {
+    g.setPen(QPen(c, width, Qt::SolidLine, Qt::FlatCap));
+    g.drawLine(a, b);
+}
+
+Box fraction(const Box &num, const Box &den, const MathStyle &st, bool bar) {
+    Box b;
+    const double pad = st.em() * 0.12, rule = st.em() * 0.055, axis = st.axis();
+    b.w = qMax(num.w, den.w) + pad * 2;
+    b.asc = axis + rule / 2 + pad + num.desc + num.asc;
+    b.desc = qMax(0.0, -axis + rule / 2 + pad + den.asc + den.desc);
+    const QColor c = st.color;
+    const double w = b.w;
+    b.draw = [=](QPainter &g, QPointF at) {
+        num.draw(g, {at.x() + (w - num.w) / 2, at.y() - axis - rule / 2 - pad - num.desc});
+        den.draw(g, {at.x() + (w - den.w) / 2, at.y() - axis + rule / 2 + pad + den.asc});
+        if (bar) drawLine(g, c, rule, {at.x() + pad / 2, at.y() - axis}, {at.x() + w - pad / 2, at.y() - axis});
+    };
+    return b;
+}
+
+Box radical(const Box &e, const Box &deg, const MathStyle &st) {
+    Box b;
+    const double rule = st.em() * 0.055, gap = st.em() * 0.12, hook = st.em() * 0.55;
+    const double lead = qMax(0.0, deg.w - hook * 0.4);
+    b.w = lead + hook + e.w + st.em() * 0.08;
+    b.asc = e.asc + gap + rule;
+    b.desc = e.desc;
+    const QColor c = st.color;
+    const double top = b.asc - rule / 2, w = b.w;
+    b.draw = [=](QPainter &g, QPointF at) {
+        const double x = at.x() + lead, h = top + e.desc;
+        QPainterPath p;
+        p.moveTo(x, at.y() + e.desc - h * 0.45);
+        p.lineTo(x + hook * 0.25, at.y() + e.desc - h * 0.52);
+        p.lineTo(x + hook * 0.55, at.y() + e.desc);
+        p.lineTo(x + hook * 0.92, at.y() - top);
+        p.lineTo(at.x() + w, at.y() - top);
+        g.strokePath(p, QPen(c, rule, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin));
+        deg.draw(g, {at.x(), at.y() + e.desc - h * 0.55 - deg.desc});
+        e.draw(g, {x + hook, at.y()});
+    };
+    return b;
+}
+
+Box scripts(const Box &base, const Box &sub, const Box &sup, const MathStyle &st, bool pre = false) {
+    Box b;
+    const bool hasSub = sub.w > 0, hasSup = sup.w > 0;
+    const double up = hasSup ? qMax(base.asc - sup.asc * 0.55, st.em() * 0.36) : 0;
+    double down = hasSub ? qMax(base.desc + sub.asc * 0.35, st.em() * 0.18) : 0;
+    if (hasSub && hasSup) down = qMax(down, sub.asc + sup.desc - up + st.em() * 0.08);
+    const double sw = qMax(sub.w, sup.w);
+    b.w = base.w + sw + st.em() * 0.04;
+    b.asc = qMax(base.asc, up + sup.asc);
+    b.desc = qMax(base.desc, down + sub.desc);
+    b.draw = [=](QPainter &g, QPointF at) {
+        const double bx = at.x() + (pre ? sw : 0), sx = pre ? at.x() : at.x() + base.w + st.em() * 0.02;
+        base.draw(g, {bx, at.y()});
+        if (hasSup) sup.draw(g, {sx, at.y() - up});
+        if (hasSub) sub.draw(g, {sx, at.y() + down});
+    };
+    return b;
+}
+
+// vật đặt chồng trên / dưới (cận của tổng, lim)
+Box stack(const Box &mid, const Box &under, const Box &over, const MathStyle &st) {
+    Box b;
+    const double gap = st.em() * 0.1;
+    b.w = qMax(mid.w, qMax(under.w, over.w));
+    b.asc = mid.asc + (over.w > 0 ? gap + over.asc + over.desc : 0);
+    b.desc = mid.desc + (under.w > 0 ? gap + under.asc + under.desc : 0);
+    const double w = b.w;
+    b.draw = [=](QPainter &g, QPointF at) {
+        mid.draw(g, {at.x() + (w - mid.w) / 2, at.y()});
+        if (over.w > 0) over.draw(g, {at.x() + (w - over.w) / 2, at.y() - mid.asc - gap - over.desc});
+        if (under.w > 0) under.draw(g, {at.x() + (w - under.w) / 2, at.y() + mid.desc + gap + under.asc});
+    };
+    return b;
+}
+
+// dấu tổng, tích, tích phân: cỡ lớn, canh giữa theo trục
+Box bigOp(const QString &ch, const MathStyle &st) {
+    MathStyle big = st;
+    big.size = st.size * 1.65;
+    const QFont f = big.font(false);
+    const QFontMetricsF m(f);
+    const QRectF r = m.tightBoundingRect(ch);
+    Box b;
+    b.w = m.horizontalAdvance(ch);
+    const double shift = -st.axis() - r.center().y();
+    b.asc = -r.top() - shift;
+    b.desc = r.bottom() + shift;
+    const QColor c = st.color;
+    b.draw = [=](QPainter &g, QPointF at) { g.setFont(f); g.setPen(c); g.drawText(at + QPointF(0, shift), ch); };
+    return b;
+}
+
+// ngoặc co giãn theo chiều cao phần bên trong
+Box fence(const QString &ch, double asc, double desc, const MathStyle &st) {
+    if (ch.isEmpty()) return empty();
+    Box b;
+    const double axis = st.axis(), half = qMax(qMax(asc - axis, desc + axis), st.em() * 0.5);
+    b.asc = axis + half;
+    b.desc = half - axis;
+    b.w = st.em() * 0.34 + half * 0.08;
+    const QColor c = st.color;
+    const double w = b.w, rule = st.em() * 0.06;
+    b.draw = [=](QPainter &g, QPointF at) {
+        const double mid = at.y() - axis, top = mid - half + rule, bot = mid + half - rule;
+        const double l = at.x() + w * 0.2, r = at.x() + w * 0.8;
+        QPainterPath p;
+        const QChar k = ch[0];
+        if (k == '(' || k == ')') {
+            const double from = k == '(' ? r : l, to = k == '(' ? l - w * 0.15 : r + w * 0.15;
+            p.moveTo(from, top);
+            p.cubicTo(to, top + half * 0.55, to, bot - half * 0.55, from, bot);
+        } else if (k == '[' || k == ']' || k == QChar(0x2308) || k == QChar(0x230A) || k == QChar(0x2309) || k == QChar(0x230B)) {
+            const bool left = k == '[' || k == QChar(0x2308) || k == QChar(0x230A);
+            const double x = left ? l : r, o = left ? r : l;
+            if (k != QChar(0x230A) && k != QChar(0x230B)) { p.moveTo(o, top); p.lineTo(x, top); } else p.moveTo(x, top);
+            p.lineTo(x, bot);
+            if (k != QChar(0x2308) && k != QChar(0x2309)) p.lineTo(o, bot);
+        } else if (k == '{' || k == '}') {
+            const double a = k == '{' ? r : l, z = k == '{' ? l : r, c0 = (l + r) / 2;
+            p.moveTo(a, top);
+            p.cubicTo(c0, top, c0, top + half * 0.2, c0, mid - half * 0.45);
+            p.quadTo(c0, mid, z, mid);
+            p.quadTo(c0, mid, c0, mid + half * 0.45);
+            p.cubicTo(c0, bot - half * 0.2, c0, bot, a, bot);
+        } else if (k == '|' || k == QChar(0x2016) || k == QChar(0x2223)) {
+            p.moveTo((l + r) / 2, top); p.lineTo((l + r) / 2, bot);
+            if (k == QChar(0x2016)) { p.moveTo((l + r) / 2 + w * 0.25, top); p.lineTo((l + r) / 2 + w * 0.25, bot); }
+        } else if (k == QChar(0x27E8) || k == QChar(0x2329) || k == '<') {
+            p.moveTo(r, top); p.lineTo(l, mid); p.lineTo(r, bot);
+        } else if (k == QChar(0x27E9) || k == QChar(0x232A) || k == '>') {
+            p.moveTo(l, top); p.lineTo(r, mid); p.lineTo(l, bot);
+        } else {
+            g.setFont(st.font(false)); g.setPen(c); g.drawText(at, ch);
+            return;
+        }
+        g.strokePath(p, QPen(c, rule, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    };
+    return b;
+}
+
+Box grid(const QVector<QVector<Box>> &cells, const MathStyle &st, bool centre) {
+    int cols = 0;
+    for (const auto &r : cells) cols = qMax(cols, int(r.size()));
+    QVector<double> cw(cols, 0), up(cells.size(), 0), down(cells.size(), 0);
+    for (int r = 0; r < cells.size(); r++) {
+        up[r] = st.em() * 0.72;
+        down[r] = st.em() * 0.22;
+        for (int c = 0; c < cells[r].size(); c++) {
+            cw[c] = qMax(cw[c], cells[r][c].w);
+            up[r] = qMax(up[r], cells[r][c].asc);
+            down[r] = qMax(down[r], cells[r][c].desc);
+        }
+    }
+    const double gx = st.em() * 0.8, gy = st.em() * 0.22;
+    Box b;
+    for (double w : cw) b.w += w + gx;
+    b.w = qMax(0.0, b.w - gx);
+    double h = 0;
+    for (int r = 0; r < cells.size(); r++) h += up[r] + down[r] + (r ? gy : 0);
+    b.asc = h / 2 + st.axis();
+    b.desc = h - b.asc;
+    const double asc = b.asc;
+    b.draw = [=](QPainter &g, QPointF at) {
+        double y = at.y() - asc;
+        for (int r = 0; r < cells.size(); r++) {
+            double x = at.x();
+            for (int c = 0; c < cells[r].size(); c++) {
+                cells[r][c].draw(g, {x + (centre ? (cw[c] - cells[r][c].w) / 2 : 0), y + up[r]});
+                x += cw[c] + gx;
+            }
+            y += up[r] + down[r] + gy;
+        }
+    };
+    return b;
+}
+
+Box math(const QDomElement &e, const MathStyle &st, int depth);
+Box children(const QDomElement &e, const MathStyle &st, int depth) {
+    QVector<Box> out;
+    for (auto c = e.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) out << math(c, st, depth + 1);
+    return row(out);
+}
+
+Box math(const QDomElement &e, const MathStyle &st, int depth) {
+    const QString t = e.tagName();
+    if (depth > 60 || t.endsWith("Pr")) return empty();
+    auto part = [&](const char *tag, const MathStyle &s) { const QDomElement k = kid(e, tag); return k.isNull() ? empty() : children(k, s, depth); };
+    if (t == "m:r" || t == "w:r") {
+        MathStyle s = st;
+        const QDomElement wr = kid(e, "w:rPr");
+        const QString color = val(kid(wr, "w:color"));
+        if (color.size() == 6 && QColor::isValidColorName("#" + color)) s.color = QColor::fromString("#" + color);
+        const QDomElement mr = kid(e, "m:rPr");
+        const bool plain = val(kid(mr, "m:sty")) == "p" || !kid(mr, "m:nor").isNull();
+        QString text;
+        for (auto c = e.firstChildElement(); !c.isNull(); c = c.nextSiblingElement())
+            if (c.tagName() == "m:t" || c.tagName() == "w:t") text += c.text();
+        return mathText(text, s, plain, st.size > 7.5);
+    }
+    if (t == "m:f") {
+        const QString type = val(kid(kid(e, "m:fPr"), "m:type"), "bar");
+        if (type == "lin" || type == "skw")
+            return row({part("m:num", st), glyphs("/", st, false), part("m:den", st)});
+        return fraction(part("m:num", st), part("m:den", st), st, type != "noBar");
+    }
+    if (t == "m:rad") {
+        const bool hide = val(kid(kid(e, "m:radPr"), "m:degHide"), "0") != "0" && !kid(kid(e, "m:radPr"), "m:degHide").isNull();
+        return radical(part("m:e", st), hide ? empty() : part("m:deg", st.script()), st);
+    }
+    if (t == "m:sSup") return scripts(part("m:e", st), empty(), part("m:sup", st.script()), st);
+    if (t == "m:sSub") return scripts(part("m:e", st), part("m:sub", st.script()), empty(), st);
+    if (t == "m:sSubSup") return scripts(part("m:e", st), part("m:sub", st.script()), part("m:sup", st.script()), st);
+    if (t == "m:sPre") return scripts(part("m:e", st), part("m:sub", st.script()), part("m:sup", st.script()), st, true);
+    if (t == "m:nary") {
+        const QDomElement pr = kid(e, "m:naryPr");
+        const QDomElement ch = kid(pr, "m:chr");
+        const QString sym = ch.isNull() ? QString(QChar(0x222B)) : val(ch);
+        const bool integral = !sym.isEmpty() && sym[0].unicode() >= 0x222B && sym[0].unicode() <= 0x2233;
+        const QString loc = val(kid(pr, "m:limLoc"), integral ? "subSup" : "undOvr");
+        const Box op = bigOp(sym, st), sub = part("m:sub", st.script()), sup = part("m:sup", st.script());
+        const Box head = loc == "undOvr" ? stack(op, sub, sup, st) : scripts(op, sub, sup, st);
+        Box gap = empty();
+        gap.w = st.em() * 0.12;
+        return row({head, gap, part("m:e", st)});
+    }
+    if (t == "m:d") {
+        const QDomElement pr = kid(e, "m:dPr");
+        auto ch = [&](const char *tag, const char *fallback) { const QDomElement k = kid(pr, tag); return k.isNull() ? QString(fallback) : val(k); };
+        const QString open = ch("m:begChr", "("), close = ch("m:endChr", ")"), sep = ch("m:sepChr", "|");
+        QVector<Box> inner;
+        for (auto c = kid(e, "m:e"); !c.isNull(); c = c.nextSiblingElement("m:e")) inner << children(c, st, depth);
+        const Box all = row(inner);
+        QVector<Box> out{fence(open, all.asc, all.desc, st)};
+        for (int i = 0; i < inner.size(); i++) {
+            if (i) out << fence(sep, all.asc, all.desc, st);
+            out << inner[i];
+        }
+        out << fence(close, all.asc, all.desc, st);
+        return row(out);
+    }
+    if (t == "m:m") {
+        QVector<QVector<Box>> cells;
+        for (auto r = kid(e, "m:mr"); !r.isNull() && cells.size() < 100; r = r.nextSiblingElement("m:mr")) {
+            QVector<Box> line;
+            for (auto c = kid(r, "m:e"); !c.isNull() && line.size() < 50; c = c.nextSiblingElement("m:e")) line << children(c, st, depth);
+            cells << line;
+        }
+        return grid(cells, st, true);
+    }
+    if (t == "m:eqArr") {
+        QVector<QVector<Box>> cells;
+        for (auto c = kid(e, "m:e"); !c.isNull() && cells.size() < 100; c = c.nextSiblingElement("m:e")) cells << QVector<Box>{children(c, st, depth)};
+        return grid(cells, st, false);
+    }
+    if (t == "m:func") {
+        MathStyle s = st;
+        const Box name = part("m:fName", s);
+        Box gap = empty();
+        gap.w = st.em() * 0.17;
+        return row({name, gap, part("m:e", st)});
+    }
+    if (t == "m:limLow" || t == "m:limUpp") {
+        const Box lim = part("m:lim", st.script());
+        return t == "m:limLow" ? stack(part("m:e", st), lim, empty(), st) : stack(part("m:e", st), empty(), lim, st);
+    }
+    if (t == "m:acc" || t == "m:bar" || t == "m:groupChr") {
+        const QDomElement pr = kid(e, t == "m:acc" ? "m:accPr" : t == "m:bar" ? "m:barPr" : "m:groupChrPr");
+        const Box in = part("m:e", st);
+        const QDomElement ch = kid(pr, "m:chr");
+        const QString mark = t == "m:bar" ? QString() : ch.isNull() ? QString(QChar(t == "m:acc" ? 0x0302 : 0x23DF)) : val(ch);
+        const bool below = t == "m:bar" ? val(kid(pr, "m:pos"), "bot") == "bot" : t == "m:groupChr" && val(kid(pr, "m:pos"), "bot") == "bot";
+        Box b = in;
+        const double room = st.em() * 0.22;
+        if (below) b.desc += room; else b.asc += room;
+        const QColor c = st.color;
+        const double rule = st.em() * 0.055;
+        b.draw = [=](QPainter &g, QPointF at) {
+            in.draw(g, at);
+            const double y = below ? at.y() + in.desc + room * 0.55 : at.y() - in.asc - room * 0.3;
+            const double l = at.x() + st.em() * 0.04, r = at.x() + in.w - st.em() * 0.04, m = (l + r) / 2;
+            const ushort k = mark.isEmpty() ? 0 : mark[0].unicode();
+            QPainterPath p;
+            if (k == 0 || k == 0x0304 || k == 0x0305 || k == 0x00AF) { p.moveTo(l, y); p.lineTo(r, y); }
+            else if (k == 0x0302 || k == '^') { p.moveTo(m - st.em() * 0.18, y + room * 0.3); p.lineTo(m, y - room * 0.2); p.lineTo(m + st.em() * 0.18, y + room * 0.3); }
+            else if (k == 0x20D7 || k == 0x2192) { p.moveTo(l, y); p.lineTo(r, y); p.moveTo(r - room * 0.5, y - room * 0.3); p.lineTo(r, y); p.lineTo(r - room * 0.5, y + room * 0.3); }
+            else if (k == 0x23DF || k == 0x23DE) {
+                const double d = (k == 0x23DF ? 1 : -1) * room * 0.45;
+                p.moveTo(l, y - d); p.quadTo(l, y, l + room, y); p.lineTo(m - room, y); p.quadTo(m, y, m, y + d);
+                p.quadTo(m, y, m + room, y); p.lineTo(r - room, y); p.quadTo(r, y, r, y - d);
+            } else {
+                QString s(mark);
+                if (k == 0x0307) s = QString(QChar(0x02D9));
+                else if (k == 0x0308) s = QString(QChar(0x00A8));
+                else if (k == 0x0303) s = "~";
+                g.setFont(st.font(false)); g.setPen(c);
+                g.drawText(QRectF(at.x(), y - st.em() * 0.6, in.w, st.em()), Qt::AlignCenter, s);
+                return;
+            }
+            g.strokePath(p, QPen(c, rule));
+        };
+        return b;
+    }
+    if (t == "m:borderBox") {
+        const Box in = part("m:e", st);
+        const double pad = st.em() * 0.2;
+        Box b;
+        b.w = in.w + pad * 2; b.asc = in.asc + pad; b.desc = in.desc + pad;
+        const QColor c = st.color;
+        b.draw = [=](QPainter &g, QPointF at) {
+            g.setPen(QPen(c, st.em() * 0.05));
+            g.setBrush(Qt::NoBrush);
+            g.drawRect(QRectF(at.x(), at.y() - in.asc - pad, in.w + pad * 2, in.asc + in.desc + pad * 2));
+            in.draw(g, at + QPointF(pad, 0));
+        };
+        return b;
+    }
+    return children(e, st, depth);
+}
+
+// ---------- bảng lồng ----------
+struct Piece { std::shared_ptr<QTextLayout> text; Box table; double x = 0, y = 0; bool isTable = false; };
+struct Cell {
+    double x = 0, y = 0, w = 0, h = 0, content = 0;
+    int row = 0, col = 0, span = 1, vmerge = 0;  // 1 đầu ô gộp dọc, 2 phần bị gộp
+    QColor fill;
+    QString vAlign;
+    QVector<Piece> pieces;
+};
+
+Box table(const QDomElement &tbl, const CharFmt &base, double avail, int depth);
+
+thread_local bool noWrapText = false;  // wps:bodyPr wrap="none": dòng không bị ngắt theo khung
+thread_local bool inTable = false;
+thread_local int fieldPage = 0, fieldTotal = 0;
+thread_local const ImageSource *boxImages = nullptr;  // ảnh chèn giữa dòng trong hộp chữ
+thread_local const VectorSource *boxVectors = nullptr;  // chỉ đặt trong lúc makeEmbed chạy
+thread_local const QHash<QString, StyleDef> *boxStyles = nullptr;  // kiểu đoạn cho chữ trong hộp
+const QHash<QString, ListDef> *boxLists = nullptr;                  // danh sách của văn bản đang dàn trang
+thread_local QHash<QString, QVector<int>> boxCounts;               // bộ đếm số thứ tự trong một hộp
+
+QColor markColor(const QString &name) {
+    static const QHash<QString, QRgb> marks{{"yellow", 0xffffff00}, {"green", 0xff00ff00}, {"cyan", 0xff00ffff}, {"magenta", 0xffff00ff},
+        {"blue", 0xff0000ff}, {"red", 0xffff0000}, {"darkBlue", 0xff000080}, {"darkCyan", 0xff008080}, {"darkGreen", 0xff008000},
+        {"darkMagenta", 0xff800080}, {"darkRed", 0xff800000}, {"darkYellow", 0xff808000}, {"darkGray", 0xff808080},
+        {"lightGray", 0xffc0c0c0}, {"black", 0xff000000}, {"white", 0xffffffff}};
+    return marks.contains(name) ? QColor::fromRgb(marks.value(name)) : QColor();
+}
+
+// Ký hiệu đầu dòng của đoạn có w:numPr; left và hanging (point) lấy theo cấp
+QString boxLabel(const QDomElement &pPr, double &left, double &hanging) {
+    const QDomElement numPr = kid(pPr, "w:numPr");
+    const QString id = val(kid(numPr, "w:numId"));
+    if (!boxLists || id.isEmpty() || id == "0") return {};
+    const auto def = boxLists->constFind(id);
+    const int level = qBound(0, val(kid(numPr, "w:ilvl")).toInt(), 8);
+    if (def == boxLists->constEnd() || level >= def->levels.size()) return {};
+    const ListLevel &lvl = def->levels[level];
+    left = lvl.left;
+    hanging = lvl.hanging;
+    if (lvl.fmt == "bullet") {
+        if (lvl.text.isEmpty()) return {};
+        const QChar c = lvl.text.at(0);
+        if (c.unicode() == 0xF0A7 || c.unicode() == 0x00A7) return QStringLiteral("▪");
+        if (c == 'o') return QStringLiteral("o");
+        if (c.unicode() >= 0xF000) return QStringLiteral("•");
+        return lvl.text;
+    }
+    if (lvl.fmt == "none") return {};
+    QVector<int> &count = boxCounts[def->abs];
+    if (count.size() < 9) count = QVector<int>(9, 0);
+    count[level]++;
+    for (int i = level + 1; i < 9; i++) count[i] = 0;
+    QString label = lvl.text;
+    for (int i = 0; i <= level && i < def->levels.size(); i++) {
+        const int n = def->levels[i].start + qMax(1, count[i]) - 1;
+        const QString &fmt = def->levels[i].fmt;
+        QString part = QString::number(n);
+        if (fmt == "lowerLetter" || fmt == "upperLetter") part = QString((n - 1) / 26 % 8 + 1, QChar((fmt == "upperLetter" ? 'A' : 'a') + (n - 1) % 26));
+        else if (fmt == "lowerRoman" || fmt == "upperRoman") part = romanNumber(n, fmt == "upperRoman");
+        label.replace("%" + QString::number(i + 1), part);
+    }
+    return label;
+}
+
+// Ảnh trong dòng của một đoạn thuộc hộp chữ (logo ở đầu trang...)
+QVector<Box> inlinePictures(const QDomElement &p) {
+    QVector<Box> out;
+    if (!boxImages || !*boxImages) return out;
+    const auto inlines = p.elementsByTagName("wp:inline");
+    for (int i = 0; i < inlines.size() && i < 32; i++) {
+        const QDomElement in = inlines.at(i).toElement(), ext = kid(in, "wp:extent");
+        const auto blips = in.elementsByTagName("a:blip");
+        if (blips.isEmpty()) continue;
+        QImage img = (*boxImages)(blips.at(0).toElement().attribute("r:embed"));
+        if (img.isNull()) continue;
+        const auto crops = in.elementsByTagName("a:srcRect");
+        if (!crops.isEmpty()) img = cropped(img, crops.at(0).toElement());
+        const double w = qBound(1.0, ext.attribute("cx").toDouble() / 12700, 2000.0) * K;
+        const double h = qBound(1.0, ext.attribute("cy").toDouble() / 12700, 2000.0) * K;
+        Box b;
+        b.w = w; b.asc = h; b.desc = 0;
+        b.draw = [img, w, h](QPainter &g, QPointF at) { g.drawImage(QRectF(at.x(), at.y() - h, w, h), img); };
+        out << b;
+    }
+    return out;
+}
+
+double paragraph(const QDomElement &p, const CharFmt &inherited, double width, double x, double y, QVector<Piece> &out) {
+    CharFmt base = inherited;
+    int styleAlign = 0;
+    bool styleContextual = false;
+    int styleRule = 0;    // giãn dòng của kiểu: 1 đúng styleExact pt, 2 ít nhất
+    double styleExact = 0;
+    double styleBefore = 0, styleAfter = 0, styleLine = 1.0;  // giãn đoạn theo kiểu (hoặc mặc định của tệp)
+    if (boxStyles) {
+        auto style = boxStyles->constFind(val(kid(kid(p, "w:pPr"), "w:pStyle")));
+        if (style == boxStyles->constEnd()) style = boxStyles->constFind(QString(""));
+        if (style == boxStyles->constEnd()) style = boxStyles->constFind(QStringLiteral("Normal"));
+        if (style != boxStyles->constEnd()) {
+            styleBefore = style->par.before;
+            styleAfter = style->par.after;
+            if (style->par.lineRule == 0 && style->par.spacing > 0) styleLine = style->par.spacing;
+            styleRule = style->par.lineRule;
+            styleExact = style->par.lineH;
+            base.font = style->chr.font;
+            base.size = style->chr.size;
+            base.bold = style->chr.bold;
+            base.italic = style->chr.italic;
+            base.caps = style->chr.caps;
+            base.kern = style->chr.kern;
+            if (style->chr.color) base.color = style->chr.color;
+            styleAlign = style->par.align;
+            styleContextual = style->par.contextual;
+        }
+    }
+    if (inTable && kid(kid(p, "w:pPr"), "w:pStyle").isNull()) { styleBefore = styleAfter = 0; styleLine = 1.0; }  // kiểu bảng: không giãn đoạn
+    const QDomElement pPr = kid(p, "w:pPr"), spacing = kid(pPr, "w:spacing"), ind = kid(pPr, "w:ind");
+    double before = qBound(0.0, spacing.hasAttribute("w:before") ? spacing.attribute("w:before").toDouble() / 20 : styleBefore, 200.0) * K;
+    double after = qBound(0.0, spacing.hasAttribute("w:after") ? spacing.attribute("w:after").toDouble() / 20 : styleAfter, 200.0) * K;
+    if (styleContextual || !kid(pPr, "w:contextualSpacing").isNull()) {  // các đoạn cùng kiểu liền nhau không giãn
+        const QString mine = val(kid(pPr, "w:pStyle"));
+        auto same = [&](const QDomElement &o) { return o.tagName() == "w:p" && val(kid(kid(o, "w:pPr"), "w:pStyle")) == mine; };
+        if (same(p.previousSiblingElement())) before = 0;
+        if (same(p.nextSiblingElement())) after = 0;
+    }
+    double factor = 1.05 * qBound(0.7, styleLine, 4.0);
+    if (spacing.attribute("w:lineRule", "auto") == "auto" && spacing.attribute("w:line").toDouble() > 0)
+        factor = qBound(0.7, spacing.attribute("w:line").toDouble() / 240 * 1.05, 4.0);
+    double listLeft = 0, listHanging = 0;
+    const QString label = boxLabel(pPr, listLeft, listHanging);
+    if (!ind.isNull() && (ind.hasAttribute("w:left") || ind.hasAttribute("w:start"))) listLeft = ind.attribute("w:left", ind.attribute("w:start")).toDouble() / 20;
+    if (ind.hasAttribute("w:hanging")) listHanging = ind.attribute("w:hanging").toDouble() / 20;
+    const double left = label.isEmpty() ? qBound(0.0, ind.attribute("w:left", ind.attribute("w:start")).toDouble() / 20, 500.0) * K
+                                        : qBound(0.0, listLeft, 500.0) * K;
+    const double right = qBound(0.0, ind.attribute("w:right", ind.attribute("w:end")).toDouble() / 20, 500.0) * K;
+    QString text;
+    QList<QTextLayout::FormatRange> ranges;
+    const QColor plain = base.color ? QColor(base.color) : QColor(Qt::black);
+    CharFmt first = base;
+    bool firstSet = false;
+    QString instr, value;  // trường đang đọc; value: số trang thay cho kết quả cũ
+    int fieldState = 0;    // 0 ngoài trường, 1 trong lệnh, 2 trong kết quả
+    auto fieldValue = [](const QString &code) {
+        const QString name = code.simplified().section(' ', 0, 0).toUpper();
+        return name == "PAGE" && fieldPage > 0 ? QString::number(fieldPage) : name == "NUMPAGES" && fieldTotal > 0 ? QString::number(fieldTotal) : QString();
+    };
+    for (auto r = p.firstChildElement(); !r.isNull(); r = r.nextSiblingElement()) {
+        QList<QDomElement> runs;
+        if (r.tagName() == "w:r") runs << r;
+        else if (r.tagName() == "w:hyperlink" || r.tagName() == "w:ins" || r.tagName() == "w:fldSimple")
+            for (auto c = kid(r, "w:r"); !c.isNull(); c = c.nextSiblingElement("w:r")) runs << c;
+        for (const QDomElement &run : runs) {
+            CharFmt f = base;
+            const QDomElement pr = kid(run, "w:rPr");
+            auto on = [&](const char *tag) { const QDomElement k = kid(pr, tag); return !k.isNull() && val(k, "1") != "0" && val(k, "1") != "false"; };
+            f.bold = base.bold || on("w:b");
+            f.italic = base.italic || on("w:i");
+            f.underline = on("w:u");
+            const double sz = val(kid(pr, "w:sz")).toDouble() / 2;
+            if (sz > 0) f.size = qBound(1.0, sz, 200.0);
+            const QString font = kid(pr, "w:rFonts").attribute("w:ascii");
+            if (!font.isEmpty()) f.font = font;
+            const QString color = val(kid(pr, "w:color"));
+            const int from = text.size();
+            const QString simple = r.tagName() == "w:fldSimple" ? fieldValue(r.attribute("w:instr")) : QString();
+            for (auto c = run.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
+                if (c.tagName() == "w:fldChar") {
+                    const QString type = c.attribute("w:fldCharType");
+                    if (type == "begin") { fieldState = 1; instr.clear(); value.clear(); }
+                    else if (type == "separate") { fieldState = 2; value = fieldValue(instr); }
+                    else { fieldState = 0; value.clear(); }
+                } else if (c.tagName() == "w:instrText") instr += c.text();
+                else if (c.tagName() == "w:t") {
+                    if (fieldState == 2 && !value.isNull()) { text += value; value = QStringLiteral(""); }
+                    else if (!simple.isNull()) text += simple;
+                    else text += c.text();
+                } else if (c.tagName() == "w:tab") text += '\t';
+                else if (c.tagName() == "w:br") text += QChar::LineSeparator;
+            }
+            if (text.size() == from) continue;
+            QFont q(f.font);
+            q.setPixelSize(qMax(1, qRound(f.size * K)));
+            q.setBold(f.bold); q.setItalic(f.italic); q.setUnderline(f.underline);
+            q.setHintingPreference(QFont::PreferNoHinting);
+            QTextCharFormat tf;
+            if (kid(pr, "w:kern").isNull() && !base.kern &&  // Word không co cặp, nối chữ nếu chưa bật w:kern
+                plainScript(QStringView(text).mid(from)))
+                q.setStyleStrategy(QFont::PreferNoShaping);
+            tf.setFont(q);
+            tf.setForeground(color.size() == 6 && QColor::isValidColorName("#" + color) ? QColor::fromString("#" + color) : plain);
+            if (on("w:strike")) tf.setFontStrikeOut(true);
+            if (on("w:caps") || (base.caps == 1 && kid(pr, "w:caps").isNull())) tf.setFontCapitalization(QFont::AllUppercase);
+            else if (on("w:smallCaps") || (base.caps == 2 && kid(pr, "w:smallCaps").isNull())) tf.setFontCapitalization(QFont::SmallCaps);
+            const QDomElement shd = kid(pr, "w:shd");
+            if (const QRgb bg = shadeMix(shd.attribute("w:val"), shd.attribute("w:color"), shd.attribute("w:fill"))) tf.setBackground(QColor(bg));
+            const QColor mark = markColor(val(kid(pr, "w:highlight")));
+            if (mark.isValid()) tf.setBackground(mark);
+            const QString vert = val(kid(pr, "w:vertAlign"));
+            if (vert == "superscript") tf.setVerticalAlignment(QTextCharFormat::AlignSuperScript);
+            if (vert == "subscript") tf.setVerticalAlignment(QTextCharFormat::AlignSubScript);
+            ranges.append({from, int(text.size()) - from, tf});
+            if (!firstSet) { first = f; firstSet = true; }
+        }
+    }
+    QFont q(first.font);
+    q.setPixelSize(qMax(1, qRound(first.size * K)));
+    auto t = std::make_shared<QTextLayout>(text, q);
+    QTextOption o;
+    const QString jc = val(kid(kid(p, "w:pPr"), "w:jc"));
+    o.setAlignment(jc == "center" || (jc.isEmpty() && styleAlign == 1) ? Qt::AlignHCenter
+                   : jc == "right" || jc == "end" || (jc.isEmpty() && styleAlign == 2) ? Qt::AlignRight : Qt::AlignLeft);
+    o.setWrapMode(noWrapText ? QTextOption::ManualWrap : QTextOption::WrapAtWordBoundaryOrAnywhere);
+    o.setUseDesignMetrics(true);
+    t->setTextOption(o);
+    t->setFormats(ranges);
+    double h = 0;
+    t->beginLayout();
+    for (;;) {
+        QTextLine line = t->createLine();
+        if (!line.isValid()) break;
+        line.setLineWidth(qMax(10.0, width - left - right));
+        line.setPosition(QPointF(0, h));
+        int rule = styleRule;
+        double exact = styleExact;
+        if (spacing.hasAttribute("w:line")) {
+            const QString r = spacing.attribute("w:lineRule", "auto");
+            rule = r == "exact" ? 1 : r == "atLeast" ? 2 : 0;
+            exact = spacing.attribute("w:line").toDouble() / 20;
+        }
+        const double natural = line.height() * factor;
+        h += rule == 1 ? qBound(1.0, exact, 500.0) * K : rule == 2 ? qMax(line.height() * 1.05, qMin(exact, 500.0) * K) : natural;
+    }
+    t->endLayout();
+    const QVector<Box> pictures = inlinePictures(p);
+    if (!label.isEmpty()) {
+        auto mark = std::make_shared<QTextLayout>(label, q);
+        QTextCharFormat tf = ranges.isEmpty() ? QTextCharFormat() : ranges.first().format;
+        tf.clearBackground();
+        tf.setFontUnderline(false);
+        mark->setFormats({{0, int(label.size()), tf}});
+        mark->beginLayout();
+        QTextLine line = mark->createLine();
+        if (line.isValid()) { line.setLineWidth(1e6); line.setPosition(QPointF(0, 0)); }
+        mark->endLayout();
+        out.append({mark, {}, x + qMax(0.0, left - listHanging * K), y + before, false});
+    }
+    if (pictures.isEmpty()) {
+        out.append({t, {}, x + left, y + before, false});
+        return before + h + after;
+    }
+    if (text.trimmed().isEmpty()) h = 0;
+    else out.append({t, {}, x + left, y + before, false});
+    double wide = 0, tall = 0;
+    for (const Box &b : pictures) wide += b.w, tall = qMax(tall, b.asc);
+    const double room = qMax(0.0, width - left - right - wide);
+    double at = x + left + (jc == "center" ? room / 2 : jc == "right" || jc == "end" ? room : 0);
+    for (const Box &b : pictures) {
+        out.append({nullptr, b, at, y + before + h + tall - b.asc, true});
+        at += b.w;
+    }
+    return before + h + tall + after;
+}
+
+Box table(const QDomElement &tbl, const CharFmt &base, double avail, int depth) {
+    if (depth > 8) return empty();
+    QVector<double> grid;
+    for (auto g = kid(kid(tbl, "w:tblGrid"), "w:gridCol"); !g.isNull() && grid.size() < 64; g = g.nextSiblingElement("w:gridCol"))
+        grid << qBound(1.0, g.attribute("w:w").toDouble() / 20, 1600.0) * K;
+    if (grid.isEmpty()) grid << avail;
+    double total = 0;
+    for (double w : grid) total += w;
+    if (total > avail && total > 0) for (double &w : grid) w *= avail / total;
+    total = qMin(total, avail);
+    const double padX = 5.4 * K;
+    const QDomElement tblPr = kid(tbl, "w:tblPr");
+    const QDomElement borders = kid(tblPr, "w:tblBorders");
+    bool lines = !kid(tblPr, "w:tblStyle").isNull();
+    QColor lineColor = Qt::black;
+    double lineW = 0.5 * K;
+    for (auto s = borders.firstChildElement(); !s.isNull(); s = s.nextSiblingElement()) {
+        if (val(s) == "nil" || val(s) == "none") continue;
+        lines = true;
+        const QString c = s.attribute("w:color");
+        if (c.size() == 6 && QColor::isValidColorName("#" + c)) lineColor = QColor::fromString("#" + c);
+        lineW = qBound(0.25, s.attribute("w:sz", "4").toDouble() / 8, 6.0) * K;
+    }
+    QVector<Cell> cells;
+    QVector<double> rowH, minH;
+    int r = 0;
+    for (auto tr = kid(tbl, "w:tr"); !tr.isNull() && r < 500; tr = tr.nextSiblingElement("w:tr"), r++) {
+        rowH << 0;
+        const QDomElement th = kid(kid(tr, "w:trPr"), "w:trHeight");
+        minH << qBound(0.0, val(th).toDouble() / 20, 1000.0) * K;
+        int col = 0;
+        for (auto tc = kid(tr, "w:tc"); !tc.isNull() && col < grid.size(); tc = tc.nextSiblingElement("w:tc")) {
+            Cell c;
+            c.row = r;
+            c.col = col;
+            const QDomElement pr = kid(tc, "w:tcPr");
+            c.span = qBound(1, val(kid(pr, "w:gridSpan"), "1").toInt(), int(grid.size()) - col);
+            const QDomElement vm = kid(pr, "w:vMerge");
+            if (!vm.isNull()) c.vmerge = val(vm) == "restart" ? 1 : 2;
+            const QDomElement shd = kid(pr, "w:shd");
+            if (const QRgb bg = shadeMix(shd.attribute("w:val"), shd.attribute("w:color"), shd.attribute("w:fill"))) c.fill = QColor(bg);
+            c.vAlign = val(kid(pr, "w:vAlign"));
+            for (int k = 0; k < col; k++) c.x += grid[k];
+            for (int k = col; k < col + c.span; k++) c.w += grid[k];
+            double y = 0;
+            const double inner = qMax(10.0, c.w - padX * 2);
+            for (auto e = tc.firstChildElement(); !e.isNull() && c.vmerge != 2; e = e.nextSiblingElement()) {
+                if (e.tagName() == "w:p") y += paragraph(e, base, inner, padX, y, c.pieces);
+                else if (e.tagName() == "w:tbl") {
+                    const Box t = table(e, base, inner, depth + 1);
+                    c.pieces.append({nullptr, t, padX, y, true});
+                    y += t.asc + t.desc;
+                }
+            }
+            c.content = y + 1.5 * K;
+            if (c.vmerge != 1) rowH[r] = qMax(rowH[r], c.content);
+            col += c.span;
+            cells << c;
+        }
+    }
+    for (int i = 0; i < rowH.size(); i++) rowH[i] = qMax(rowH[i], qMax(minH[i], base.size * K * 1.2));
+    // ô gộp dọc: kéo dài qua các hàng bên dưới
+    for (Cell &c : cells) {
+        if (c.vmerge == 2) continue;
+        int last = c.row;
+        while (c.vmerge == 1 && std::any_of(cells.begin(), cells.end(), [&](const Cell &o) { return o.row == last + 1 && o.col == c.col && o.vmerge == 2; })) last++;
+        for (int k = c.row; k <= last; k++) c.h += rowH[k];
+        if (c.content > c.h) { rowH[last] += c.content - c.h; c.h = c.content; }
+    }
+    double height = 0;
+    QVector<double> top;
+    for (double h : rowH) { top << height; height += h; }
+    for (Cell &c : cells) {
+        c.y = top[c.row];
+        if (c.vmerge != 1) c.h = c.vmerge == 2 ? 0 : rowH[c.row];
+    }
+    Box b;
+    b.w = total;
+    b.asc = height;
+    b.draw = [=](QPainter &g, QPointF at) {
+        const QPointF o = at - QPointF(0, height);
+        for (const Cell &c : cells) {
+            if (c.vmerge == 2) continue;
+            const QRectF rect(o.x() + c.x, o.y() + c.y, c.w, c.h);
+            if (c.fill.isValid()) g.fillRect(rect, c.fill);
+            if (lines) {
+                g.setPen(QPen(lineColor, lineW));
+                g.setBrush(Qt::NoBrush);
+                g.drawRect(rect);
+            }
+            const double free = qMax(0.0, c.h - c.content);
+            const double down = c.vAlign == "center" ? free / 2 : c.vAlign == "bottom" ? free : 0;
+            for (const Piece &p : c.pieces) {
+                const QPointF to(rect.x() + p.x, rect.y() + p.y + down);
+                if (p.isTable) p.table.draw(g, to + QPointF(0, p.table.asc));
+                else { g.setPen(Qt::black); p.text->draw(&g, to); }
+            }
+        }
+    };
+    return b;
+}
+
+// Các đoạn và bảng xếp chồng trong một khung rộng width
+double flow(const QDomElement &parent, const CharFmt &base, double width, QVector<Piece> &out, int depth) {
+    double y = 0;
+    for (auto e = parent.firstChildElement(); !e.isNull(); e = e.nextSiblingElement()) {
+        if (e.tagName() == "w:p") y += paragraph(e, base, width, 0, y, out);
+        else if (e.tagName() == "w:tbl") {
+            const Box t = table(e, base, width, depth);
+            out.append({nullptr, t, 0, y, true});
+            y += t.asc + t.desc;
+        } else if (e.tagName() == "w:sdt") {
+            QVector<Piece> inner;
+            const double h = flow(kid(e, "w:sdtContent"), base, width, inner, depth + 1);
+            for (Piece p : inner) { p.y += y; out << p; }
+            y += h;
+        }
+    }
+    return y;
+}
+void paintPieces(QPainter &g, const QVector<Piece> &pieces, QPointF at) {
+    for (const Piece &p : pieces) {
+        const QPointF to = at + QPointF(p.x, p.y);
+        if (p.isTable) p.table.draw(g, to + QPointF(0, p.table.asc));
+        else p.text->draw(&g, to);
+    }
+}
+bool textBoxImpl(QPainter &g, const QDomElement &root, const CharFmt &base, const QRectF &rect) {
+    const auto content = root.elementsByTagName("w:txbxContent");
+    if (content.isEmpty()) return false;
+    const QDomNodeList bodies = root.elementsByTagName("wps:bodyPr");
+    const QDomElement body = bodies.isEmpty() ? QDomElement() : bodies.at(0).toElement();
+    auto inset = [&](const char *name, double fallback) {
+        return body.hasAttribute(name) ? qBound(0.0, body.attribute(name).toDouble() / 12700, 200.0) * K : fallback * K;
+    };
+    const double l = inset("lIns", 7.2), t = inset("tIns", 3.6), r = inset("rIns", 7.2), b = inset("bIns", 3.6);
+    QVector<Piece> pieces;
+    boxCounts.clear();
+    noWrapText = body.attribute("wrap") == "none";
+    const double h = flow(content.at(0).toElement(), base, qMax(10.0, rect.width() - l - r), pieces, 1);
+    const bool loose = noWrapText;
+    noWrapText = false;
+    const QString anchor = body.attribute("anchor", "t");
+    const double free = rect.height() - t - b - h;
+    const double down = anchor == "ctr" ? free / 2 : anchor == "b" ? free : 0;
+    g.save();
+    const double slack = loose ? rect.width() * 0.2 : K;  // chữ không ngắt dòng được tràn nhẹ ra ngoài khung
+    g.setClipRect(rect.adjusted(-slack, -K, slack, K), Qt::IntersectClip);
+    g.setPen(base.color ? QColor(base.color) : QColor(Qt::black));
+    paintPieces(g, pieces, rect.topLeft() + QPointF(l, t + qMax(0.0, down)));
+    g.restore();
+    return true;
+}
+// Ảnh hoặc hộp chữ nằm giữa dòng (trong ô bảng, hoặc lẫn với chữ)
+// Hình kiểu cũ (VML): công thức Equation/MathType, đối tượng OLE, ảnh trong w:pict
+std::shared_ptr<Box> vmlPicture(const QDomElement &run, const ImageSource &images) {
+    const auto datas = run.elementsByTagName("v:imagedata");
+    if (datas.isEmpty() || !images) return nullptr;
+    const QDomElement data = datas.at(0).toElement(), shape = data.parentNode().toElement();
+    const QImage img = images(data.attribute("r:id", data.attribute("o:relid")));
+    if (img.isNull()) return nullptr;
+    auto length = [](const QString &style, const char *name, double fallback) {
+        static const QRegularExpression re("(?:^|;)\\s*(width|height)\\s*:\\s*([0-9.]+)\\s*(pt|in|cm|mm|px|pc)?");
+        for (auto it = re.globalMatch(style); it.hasNext();) {
+            const auto m = it.next();
+            if (m.captured(1) != QLatin1String(name)) continue;
+            const double v = m.captured(2).toDouble();
+            const QString u = m.captured(3);
+            return u == "in" ? v * 72 : u == "cm" ? v * 28.3465 : u == "mm" ? v * 2.83465 : u == "px" ? v * 0.75 : u == "pc" ? v * 12 : u.isEmpty() ? v / 12700 : v;
+        }
+        return fallback;
+    };
+    const QString style = shape.attribute("style");
+    const double w = qBound(1.0, length(style, "width", img.width() * 72.0 / 288), 2000.0) * K;
+    const double h = qBound(1.0, length(style, "height", img.height() * 72.0 / 288), 2000.0) * K;
+    // w:position: hạ công thức xuống so với dòng chữ (đơn vị nửa điểm)
+    const auto pos = run.elementsByTagName("w:position");
+    const double low = pos.isEmpty() ? 0 : qBound(-h, -pos.at(0).toElement().attribute("w:val").toDouble() / 2 * K, h);
+    auto box = std::make_shared<Box>();
+    box->w = w;
+    box->asc = h - low;
+    box->desc = low;
+    box->draw = [img, w, h, low](QPainter &g, QPointF at) {
+        g.save();
+        g.setRenderHint(QPainter::SmoothPixmapTransform);
+        g.drawImage(QRectF(at.x(), at.y() - h + low, w, h), img);
+        g.restore();
+    };
+    return box;
+}
+
+// Hình VML giữa dòng hoặc trong ô bảng
+std::shared_ptr<Box> vmlShape(const QDomElement &run, const CharFmt &base, const ImageSource &images) {
+    auto picts = run.elementsByTagName("w:pict");
+    if (picts.isEmpty()) picts = run.elementsByTagName("w:object");
+    if (picts.isEmpty()) return nullptr;
+    const QDomElement pict = picts.at(0).toElement();
+    VmlBox at;
+    if (!vmlBox(pict, at)) return nullptr;
+    auto keep = std::make_shared<QDomDocument>(run.ownerDocument());
+    auto box = std::make_shared<Box>();
+    const double w = at.w * K, h = at.h * K;
+    box->w = w;
+    box->asc = h;
+    GraphicSource src;
+    src.image = images;
+    src.base = base;
+    if (boxStyles) src.styles = *boxStyles;
+    box->draw = [keep, pict, src, w, h](QPainter &g, QPointF p) { drawVml(g, pict, QRectF(p.x(), p.y() - h, w, h), src); };
+    return box;
+}
+
+std::shared_ptr<Box> picture(const QDomElement &run, const CharFmt &base, const ImageSource &images) {
+    if (auto v = vmlPicture(run, images)) return v;
+    const auto ext = run.elementsByTagName("wp:extent");
+    if (ext.isEmpty()) return vmlShape(run, base, images);
+    const double w = qBound(1.0, ext.at(0).toElement().attribute("cx").toDouble() / 12700, 2000.0) * K;
+    const double h = qBound(1.0, ext.at(0).toElement().attribute("cy").toDouble() / 12700, 2000.0) * K;
+    auto box = std::make_shared<Box>();
+    box->w = w;
+    box->asc = h;
+    // nhóm hình, khung vẽ, hình khối trong dòng: vẽ từ XML
+    const bool shapes = !run.elementsByTagName("wps:wsp").isEmpty() || !run.elementsByTagName("wpg:wgp").isEmpty() ||
+                        !run.elementsByTagName("wpc:wpc").isEmpty();
+    if (shapes) {
+        const auto drawings = run.elementsByTagName("w:drawing");
+        if (!drawings.isEmpty()) {
+            const QDomElement drawing = drawings.at(0).toElement();
+            if (canDrawGraphic(drawing)) {
+                auto keep = std::make_shared<QDomDocument>(run.ownerDocument());
+                GraphicSource src;
+                src.image = images;
+                src.base = base;
+                if (boxStyles) src.styles = *boxStyles;
+                box->draw = [keep, drawing, src, w, h](QPainter &g, QPointF at) {
+                    GraphicSource s = src;
+                    drawGraphic(g, drawing, QRectF(at.x(), at.y() - h, w, h), s);
+                };
+                return box;
+            }
+        }
+    }
+    const auto blips = run.elementsByTagName("a:blip");
+    const auto charts = run.elementsByTagName("c:chart");
+    const auto smart = run.elementsByTagName("dgm:relIds");
+    if (!blips.isEmpty() || !charts.isEmpty() || !smart.isEmpty()) {
+        const QImage img = !images ? QImage()
+                           : !charts.isEmpty() ? images(charts.at(0).toElement().attribute("r:id"))
+                           : !smart.isEmpty() ? images(smart.at(0).toElement().attribute("r:dm"))
+                                               : images(blips.at(0).toElement().attribute("r:embed"));
+        if (img.isNull()) return nullptr;
+        const QString vector = !charts.isEmpty() ? charts.at(0).toElement().attribute("r:id")
+                             : !smart.isEmpty() ? smart.at(0).toElement().attribute("r:dm") : QString();
+        const VectorSource paint = vector.isEmpty() || !boxVectors ? VectorSource() : *boxVectors;
+        box->draw = [img, w, h, paint, vector](QPainter &g, QPointF at) {
+            g.save();
+            g.setRenderHint(QPainter::SmoothPixmapTransform);
+            bool done = false;
+            if (paint) {
+                g.save();
+                g.translate(at.x(), at.y() - h);
+                g.scale(K, K);
+                done = paint(g, vector, QSizeF(w / K, h / K));
+                g.restore();
+            }
+            if (!done) g.drawImage(QRectF(at.x(), at.y() - h, w, h), img);
+            g.restore();
+        };
+        return box;
+    }
+    if (run.elementsByTagName("w:txbxContent").isEmpty()) return nullptr;
+    auto keep = std::make_shared<QDomDocument>(run.ownerDocument());
+    const QDomElement copy = run;
+    box->draw = [keep, copy, base, w, h](QPainter &g, QPointF at) {
+        const QRectF r(at.x(), at.y() - h, w, h);
+        g.save();
+        g.setPen(QPen(QColor(120, 120, 120), 0.5 * K));
+        g.setBrush(Qt::NoBrush);
+        g.drawRect(r);
+        g.restore();
+        textBoxImpl(g, copy, base, r);
+    };
+    return box;
+}
+
+QDomElement rootOf(const QString &xml, QDomDocument &doc) {
+    if (!parseKeepingSpaces(doc, "<x>" + xml + "</x>")) return {};
+    return doc.documentElement().firstChildElement();
+}
+}  // namespace
+
+bool isEmbed(const QString &raw) {
+    return raw.startsWith("<m:oMath") || (raw.startsWith("</w:p>") && raw.contains("<w:tbl>")) ||
+           (raw.startsWith("<w:r") && raw.contains("<w:drawing") && (raw.contains("<a:blip") || raw.contains("<wps:wsp") || raw.contains("<w:txbxContent") || raw.contains("<c:chart ") || raw.contains("<dgm:relIds"))) ||
+           (raw.startsWith("<w:r") && raw.contains("<v:imagedata") && (raw.contains("<w:object") || raw.contains("<w:pict"))) ||
+           (raw.startsWith("<w:r") && raw.contains("<w:pict") && (raw.contains("<v:textbox") || raw.contains("<v:shape ") || raw.contains("<v:rect") ||
+            raw.contains("<v:oval") || raw.contains("<v:line") || raw.contains("<v:group") || raw.contains("<v:roundrect")));
+}
+
+bool drawTextBox(QPainter &g, const QString &origRun, const CharFmt &base, const QRectF &rect, const QHash<QString, StyleDef> *styles) {
+    if (origRun.size() > 500000 || !origRun.contains("<w:txbxContent")) return false;
+    struct Scope {
+        Scope(const QHash<QString, StyleDef> *s) { boxStyles = s; }
+        ~Scope() { boxStyles = nullptr; }
+    } scope(styles);
+    QDomDocument doc;
+    const QDomElement e = rootOf(origRun, doc);
+    CharFmt plain = base;
+    plain.bold = plain.italic = plain.underline = false;
+    return !e.isNull() && textBoxImpl(g, e, plain, rect);
+}
+
+void setFieldPage(int page, int total) { fieldPage = page; fieldTotal = total; }
+
+const QHash<QString, ListDef> *setBoxLists(const QHash<QString, ListDef> *lists) {
+    const auto old = boxLists;
+    boxLists = lists;
+    return old;
+}
+
+std::shared_ptr<Embed> makeEmbed(const QString &raw, const CharFmt &base, double avail, const ImageSource &images, const VectorSource &vectors,
+                                 const QHash<QString, StyleDef> *styles) {
+    struct Scope {
+        Scope(const VectorSource *v, const QHash<QString, StyleDef> *s) { boxVectors = v; boxStyles = s; }
+        ~Scope() { boxVectors = nullptr; boxStyles = nullptr; inTable = false; }
+    } scope(&vectors, styles);
+    if (raw.size() > 2000000 || !isEmbed(raw)) return nullptr;
+    QDomDocument doc;
+    Box b;
+    if (raw.startsWith("<w:r")) {
+        const QDomElement e = rootOf(raw, doc);
+        const auto made = e.isNull() ? nullptr : picture(e, base, images);
+        if (!made) return nullptr;
+        b = *made;
+    } else if (raw.startsWith("<m:oMath")) {
+        const QDomElement e = rootOf(raw, doc);
+        if (e.isNull()) return nullptr;
+        MathStyle st;
+        st.size = base.size;
+        // cỡ chữ ghi trên đoạn toán đầu tiên
+        const auto sz = e.elementsByTagName("w:sz");
+        if (!sz.isEmpty() && val(sz.at(0).toElement()).toDouble() > 0) st.size = qBound(4.0, val(sz.at(0).toElement()).toDouble() / 2, 100.0);
+        if (e.tagName() == "m:oMathPara") {
+            QVector<QVector<Box>> rows;
+            for (auto m = kid(e, "m:oMath"); !m.isNull(); m = m.nextSiblingElement("m:oMath")) rows << QVector<Box>{math(m, st, 0)};
+            b = rows.size() == 1 ? rows[0][0] : grid(rows, st, true);
+        } else b = math(e, st, 0);
+        b.asc += st.em() * 0.08;
+        b.desc += st.em() * 0.08;
+    } else {
+        const int from = raw.indexOf("<w:tbl>"), to = raw.lastIndexOf("</w:tbl>");
+        if (from < 0 || to < from) return nullptr;
+        const QDomElement e = rootOf(raw.mid(from, to + 8 - from), doc);
+        if (e.isNull()) return nullptr;
+        CharFmt cell = base;
+        cell.italic = cell.bold = cell.underline = false;
+        inTable = true;
+        b = table(e, cell, avail, 0);
+    }
+    if (b.w > avail && b.w > 0) {  // quá rộng: thu lại cho vừa dòng
+        const double k = avail / b.w;
+        const Box in = b;
+        b.w = avail; b.asc = in.asc * k; b.desc = in.desc * k;
+        b.draw = [in, k](QPainter &g, QPointF at) {
+            g.save();
+            g.translate(at);
+            g.scale(k, k);
+            in.draw(g, {0, 0});
+            g.restore();
+        };
+    }
+    auto out = std::make_shared<Embed>(b);
+    if (raw.startsWith("<w:r") && raw.contains("<wp:anchor")) {
+        const auto anchors = doc.elementsByTagName("wp:anchor");
+        const QDomElement a = anchors.isEmpty() ? QDomElement() : anchors.at(0).toElement();
+        const QDomElement h = kid(a, "wp:positionH"), v = kid(a, "wp:positionV");
+        const QDomElement hx = kid(h, "wp:posOffset"), vy = kid(v, "wp:posOffset");
+        auto rel = [](const QString &r) {
+            return r == "page" || r == "leftMargin" || r == "topMargin" ? 3 : r == "margin" ? 2
+                   : r == "column" || r == "character" || r == "paragraph" || r == "line" ? 1 : 0;
+        };
+        const int hr = rel(h.attribute("relativeFrom")), vr = rel(v.attribute("relativeFrom"));
+        if (!kid(a, "wp:wrapNone").isNull() && !hx.isNull() && !vy.isNull() && hr && vr) {
+            out->hRel = hr; out->vRel = vr;
+            out->fx = qBound(-3000.0, hx.text().toDouble() / 12700, 3000.0) * K;
+            out->fy = qBound(-3000.0, vy.text().toDouble() / 12700, 3000.0) * K;
+            out->fh = out->asc + out->desc;
+            out->w = out->asc = out->desc = 0;
+            const QString behind = a.attribute("behindDoc");
+            out->behind = behind == "1" || behind == "true";
+        }
+    }
+    return out;
+}
+
+QImage cropped(const QImage &img, const QDomElement &srcRect) {
+    auto part = [&](const char *side) { return qBound(-1.0, srcRect.attribute(side).toDouble() / 100000, 0.95); };
+    const double l = part("l"), t = part("t"), r = part("r"), b = part("b");
+    if (l == 0 && t == 0 && r == 0 && b == 0) return img;
+    const QRect keep(qRound(img.width() * l), qRound(img.height() * t),
+                     qRound(img.width() * (1 - l - r)), qRound(img.height() * (1 - t - b)));
+    if (keep.width() < 1 || keep.height() < 1 || keep.width() > 16384 || keep.height() > 16384) return img;
+    return img.copy(keep);  // cắt âm (nới rộng) để trống trong suốt
+}
+
+bool textBoxIn(QPainter &g, const QDomElement &shape, const CharFmt &base, const QRectF &rect, const ImageSource *images,
+               const QHash<QString, StyleDef> *styles) {
+    boxImages = images;
+    boxStyles = styles;
+    const bool done = textBoxImpl(g, shape, base, rect);
+    boxImages = nullptr;
+    boxStyles = nullptr;
+    return done;
+}

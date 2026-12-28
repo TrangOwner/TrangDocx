@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TrangDocx
+GenericName=Soạn thảo văn bản
+Comment=Soạn thảo văn bản .docx gọn nhẹ
+Exec=trangdocx %f
+Icon=trangdocx
+Terminal=false
+Categories=Office;WordProcessor;
+MimeType=application/vnd.openxmlformats-officedocument.wordprocessingml.document;
+StartupWMClass=trangdocx
