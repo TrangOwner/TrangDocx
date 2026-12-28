@@ -119,3 +119,5 @@ Mở **Issues**, ghi bản đang dùng, các bước gặp lỗi, kèm ảnh ch�
 - Định nghĩa hình (`geom/`): lấy từ Apache POI, giấy phép Apache 2.0
 
 TrangDocx là dự án độc lập, không liên quan đến Microsoft.
+
+Link VNLF :  https://vietnamlinuxfamily.net/u/ownertrangoffice
