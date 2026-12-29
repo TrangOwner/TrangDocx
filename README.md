@@ -1,4 +1,4 @@
-## Bản 0.9.2
+## TrangDocx 0.9.2
 
 Bản này tập trung sửa hiển thị: bảng nổi, đầu/chân trang, cước chú, phím Tab, đánh số và hộp chữ.
 
