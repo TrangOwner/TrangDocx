@@ -683,7 +683,7 @@ private slots:
                 QCOMPARE(y.pf.bookmark, x.pf.bookmark); QCOMPARE(y.pf.spacing, x.pf.spacing); QCOMPARE(y.pf.after, x.pf.after);
                 for (int k = 0; k < x.len(); k++) {  // XML gốc ghi nhớ khi mở tệp không tính
                     CharFmt got = d.formats[y.fmt[k]], want = e->doc.formats[x.fmt[k]];
-                    got.orig.clear(); want.orig.clear(); got.hAttrs.clear(); want.hAttrs.clear();
+                    got.orig.clear(); want.orig.clear(); got.hAttrs.clear(); want.hAttrs.clear(); got.fileLink = want.fileLink = false;
                     QVERIFY(got == want);
                 }
             };

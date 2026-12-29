@@ -175,6 +175,15 @@ void shape(Ctx &c, const QDomElement &wsp, const Box &b, const QBrush &groupFill
     const QPen pen = linePen(c, spPr, style);
     g.save();
     orient(g, b, true);
+    // bóng đổ ngoài: tô lại hình, lệch theo hướng và khoảng cách ghi trong tệp (chưa làm nhoè)
+    if (const QDomElement shadow = kid(kid(spPr, "a:effectLst"), "a:outerShdw"); !shadow.isNull() && brush.style() != Qt::NoBrush) {
+        const QDomElement tone = shadow.firstChildElement();
+        QColor col = withAlpha(colorOf(c.src.theme, tone), tone);
+        const double dist = qBound(0.0, shadow.attribute("dist").toDouble() / 12700, 100.0) * K, dir = shadow.attribute("dir").toDouble() / 60000 * M_PI / 180;
+        if (col.isValid())
+            for (const GeomPath &p : paths)
+                if (p.fill) g.fillPath(p.path.translated(dist * std::cos(dir) * (b.flipH ? -1 : 1), dist * std::sin(dir) * (b.flipV ? -1 : 1)), col);  // đang lật thì bù lại
+    }
     for (const GeomPath &p : paths) {
         QBrush fill = p.fill ? brush : QBrush(Qt::NoBrush);
         if (p.fill > 1 && fill.style() == Qt::SolidPattern) fill.setColor(shade(fill.color(), p.fill));
@@ -525,8 +534,10 @@ void vmlOne(Ctx &c, const QDomElement &e, const QDomElement &pict, const QRectF 
         if (dash.contains("dash")) pen.setStyle(Qt::DashLine);
         else if (dash.contains("dot")) pen.setStyle(Qt::DotLine);
     }
-    g.setPen(pen);
-    g.setBrush(brush);
+    // WordArt kiểu cũ: viền và màu là của chính các chữ, không phải của khung bao
+    const bool wordArt = !e.firstChildElement("v:textpath").attribute("string").isEmpty();
+    g.setPen(wordArt ? QPen(Qt::NoPen) : pen);
+    g.setBrush(wordArt ? QBrush(Qt::NoBrush) : brush);
     QString d = e.attribute("path");
     QString coord = e.attribute("coordsize");
     for (auto t = pict.firstChildElement("v:shapetype"); d.isEmpty() && e.attribute("o:spt").isEmpty() && !t.isNull(); t = t.nextSiblingElement("v:shapetype"))
@@ -539,13 +550,13 @@ void vmlOne(Ctx &c, const QDomElement &e, const QDomElement &pict, const QRectF 
         mirror.translate(-r.center().x(), -r.center().y());
         g.drawPath(mirror.map(freeform));
     } else if (e.tagName() == "v:line") {
-        g.drawLine(r.topLeft(), r.bottomRight());
+        g.drawLine(r.topLeft(), r.bottomRight());  // lật chỉ đổi đầu mũi tên, xử lý bên dưới
     } else if (preset == "line") {
         QPointF a = r.topLeft(), b = r.bottomRight();
         if (flip.contains('x')) std::swap(a.rx(), b.rx());
         if (flip.contains('y')) std::swap(a.ry(), b.ry());
         g.drawLine(a, b);
-    } else if (!preset.isEmpty() && (pen.style() != Qt::NoPen || brush.style() != Qt::NoBrush)) {
+    } else if (!wordArt && !preset.isEmpty() && (pen.style() != Qt::NoPen || brush.style() != Qt::NoBrush)) {
         for (const GeomPath &p : presetGeometry(preset, r)) {
             g.setPen(p.stroke ? pen : QPen(Qt::NoPen));
             g.setBrush(p.fill ? brush : QBrush(Qt::NoBrush));
@@ -555,7 +566,9 @@ void vmlOne(Ctx &c, const QDomElement &e, const QDomElement &pict, const QRectF 
         g.drawRect(r);  // hình tính bằng công thức VML chưa dựng được: vẽ khung cùng màu để không mất
     }
     if (line && !strokeEl.isNull()) {
-        const QPointF a = r.topLeft(), b = r.bottomRight();
+        QPointF a = r.topLeft(), b = r.bottomRight();
+        if (e.tagName() == "v:line" && flip.contains('x')) std::swap(a.rx(), b.rx());
+        if (e.tagName() == "v:line" && flip.contains('y')) std::swap(a.ry(), b.ry());
         auto head = [&](const QString &kind, QPointF from, QPointF tip) {
             if (kind.isEmpty() || kind == "none") return;
             QDomDocument tmp;
@@ -592,7 +605,7 @@ void vmlOne(Ctx &c, const QDomElement &e, const QDomElement &pict, const QRectF 
         }
     }
     const QDomElement box = e.firstChildElement("v:textbox");
-    if (!box.isNull()) {
+    if (!box.isNull() && !wordArt) {
         const auto bs = vmlStyle(box);
         const QStringList in = box.attribute("inset").split(',');
         auto inset = [&](int i, double fallback) { return in.value(i).trimmed().isEmpty() ? fallback : qBound(0.0, vmlLength(in.value(i), 1.0 / 12700), 100.0); };

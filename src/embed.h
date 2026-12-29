@@ -12,6 +12,7 @@ struct Embed {
     int hRel = 0, vRel = 0;
     double fx = 0, fy = 0, fh = 0;
     bool behind = false;
+    QVector<double> breaks;  // bảng lồng: các mốc (tính từ đỉnh) được phép cắt sang trang
 };
 
 // Ảnh của tệp theo mã quan hệ (r:embed)
@@ -27,10 +28,12 @@ std::shared_ptr<Embed> makeEmbed(const QString &raw, const CharFmt &base, double
 bool drawTextBox(QPainter &g, const QString &origRun, const CharFmt &base, const QRectF &rect, const QHash<QString, StyleDef> *styles = nullptr);
 bool isEmbed(const QString &raw);
 // Số trang đang vẽ, cho trường PAGE/NUMPAGES nằm trong hộp chữ của đầu/chân trang (0: giữ giá trị lưu trong tệp)
-void setFieldPage(int page, int total);
+void setFieldPage(int page, int total, const QString &label = QString());  // label: số trang đã theo định dạng của phân đoạn
 // Chữ trong w:txbxContent của `shape` (kèm wps:bodyPr), vẽ vào rect.
 bool textBoxIn(QPainter &g, const QDomElement &shape, const CharFmt &base, const QRectF &rect, const ImageSource *images = nullptr,
                const QHash<QString, StyleDef> *styles = nullptr);
+
+void setBoxTheme(const QByteArray &theme);  // theme dùng cho hình trong dòng dựng sau đó
 
 // Danh sách đánh số của văn bản, cho chữ trong hộp. Chỉ có hiệu lực trong phạm vi khai báo,
 // để không bao giờ giữ con trỏ tới văn bản đã đóng.

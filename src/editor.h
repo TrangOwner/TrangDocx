@@ -16,6 +16,7 @@ struct Laid {
     double capWidth = 0;  // chỗ chừa cho chữ hoa đầu đoạn
     QTextLayout layout;
     double width = -1, height = 0;
+    double grid = 0;  // lưới dòng dùng lúc dàn
     QVector<double> tops, heights, spill;  // spill: phần giãn dòng thêm được phép tràn xuống lề dưới (như Word)
     QVector<QPair<int, std::shared_ptr<struct Embed>>> embeds;  // công thức, bảng lồng
 };
@@ -25,6 +26,7 @@ struct Placed {  // một dòng đã xếp lên trang
     double x, y, h, w;  // đơn vị dàn trang, tính từ góc trang
     int rot = 0;        // chữ dọc trong ô: -90 đọc từ dưới lên, 90 từ trên xuống
     double px = 0, py = 0;  // gốc xoay; khi rot khác 0 thì x, y tính trong hệ đã xoay
+    double cut0 = 0, cut1 = 0;  // dòng cao hơn trang (bảng lồng): chỉ hiện đoạn [cut0, cut1] tính từ đỉnh dòng
     QTransform turn() const { return rot ? QTransform().translate(px, py).rotate(rot) : QTransform(); }
 };
 struct PageGeo {  // khổ và lề của từng trang (point)
@@ -37,6 +39,7 @@ struct NoteBox {  // một cước chú đặt ở chân trang
     int page, id;
     std::shared_ptr<QTextLayout> text;
     double y, h;
+    int from = 0, to = -1;  // cước chú dài chia nhiều trang: chỉ vẽ các dòng [from, to)
 };
 struct Deco {  // ảnh, ô bảng, ngắt trang, nền đoạn
     int page, b, c;
@@ -211,9 +214,10 @@ private:
     QVector<double> pageTops;        // tổng chiều cao các trang đứng trước (point)
     double widest = 595.3;
     QVector<SectInfo> sections;
+    double grid = 0, gridChar = 0;  // lưới của phân đoạn đang dàn (đơn vị dàn trang), 0: không có
     QVector<QPair<int, QLineF>> columnRules;               // đường kẻ giữa cột
     QSet<int> blankPages;                                  // trang trắng chèn do ngắt phân đoạn trang chẵn/lẻ
-    struct HeadRef { int page; QString style, text; };
+    struct HeadRef { int page; QString style, text, named, number; };
     QVector<HeadRef> headings;                             // cho trường STYLEREF
     PageGeo geo(int page) const { return geos.isEmpty() ? PageGeo() : geos[qBound(0, page, int(geos.size()) - 1)]; }
     PageGeo sectGeo(int sec) const;
@@ -224,7 +228,7 @@ private:
     Editor *hfView(const QString &ref, int page, const PageGeo &g, bool header, double *height);
     void paintRichHeaderFooter(QPainter &g, int page);
     QHash<QString, QPair<std::shared_ptr<Editor>, double>> hfViews;
-    double contentBottom() const;
+    double contentBottom(int blocks = INT_MAX) const;  // blocks: chỉ tính chừng ấy khối đầu
     double marginTop = -1, marginBottom = -1;  // Editor phụ của đầu/cuối trang: lề thật của trang (point)
     void placeFloating(Picture &p, int page, double column, double columnW, double anchor);
     bool keptHeaders() const { return !doc.hfParts.isEmpty() && doc.header == doc.headerOrig && doc.footer == doc.footerOrig && doc.pageNum == doc.pageNumOrig; }

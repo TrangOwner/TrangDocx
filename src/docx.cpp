@@ -465,7 +465,7 @@ static QByteArray sectSig(const Doc &d) {
     QByteArray out;
     QDataStream s(&out, QIODevice::WriteOnly);
     const PageSetup &p = d.page;
-    s << p.w << p.h << p.left << p.right << p.top << p.bottom << p.columns << p.lineNumbers << p.border << p.watermark
+    s << p.w << p.h << p.left << p.right << p.top << p.bottom << p.columns << p.lineNumbers << p.lineNumbersRun << p.lineNumberStart << p.lineNumberBy << p.border << p.watermark
       << d.header << d.footer << d.pageNum << d.diffFirst;
     return out;
 }
@@ -775,8 +775,8 @@ struct Writer {
             static const QRegularExpression drawn("w:val=\"(?!nil\"|none\")");
             if (!f.bdr.contains(drawn)) x += f.bdr;
         }
-        if (f.border && !(f.bdr == "style" && f.style == f.pStyleKind)) {
-            if (!f.bdr.isEmpty() && f.bdr != "style") x += f.bdr;
+        if (f.border && !(f.bdr.startsWith("style") && f.style == f.pStyleKind)) {
+            if (!f.bdr.isEmpty() && !f.bdr.startsWith("style")) x += f.bdr;
             else {
                 x += "<w:pBdr>";
                 const QPair<const char *, int> sides[] = {{"top", 1}, {"left", 4}, {"bottom", 2}, {"right", 8}};
@@ -1281,7 +1281,8 @@ bool saveDocx(const Doc &d, const QString &path, QString *err) {
             sect += QString("<w:%1 w:val=\"single\" w:sz=\"6\" w:space=\"24\" w:color=\"000000\"/>").arg(s);
         sect += "</w:pgBorders>";
     }
-    if (p.lineNumbers) sect += "<w:lnNumType w:countBy=\"1\" w:restart=\"newPage\"/>";
+    if (p.lineNumbers) sect += "<w:lnNumType w:countBy=\"" + QString::number(p.lineNumberBy) + (p.lineNumberStart ? "\" w:start=\"" + QString::number(p.lineNumberStart) : QString()) +
+                               "\" w:restart=\"" + (p.lineNumbersRun ? "continuous" : "newPage") + "\"/>";
     if (p.columns > 1) sect += "<w:cols w:num=\"" + QString::number(p.columns) + "\" w:space=\"720\"/>";
     if (d.diffFirst) sect += "<w:titlePg/>";
     // phân đoạn cuối: chưa đổi gì thì giữ nguyên, có đổi thì ghép thêm phần gốc còn thiếu
@@ -1791,6 +1792,7 @@ struct Reader {
     QString defStyle, minorFont, majorFont;
     QDomDocument docX, styX, numX;
     int depth = 0;
+    double linePt = 12;  // một "dòng" của beforeLines/afterLines: bước lưới dòng nếu tài liệu có
 
     // Dạng Strict ghi số đo kèm đơn vị ("510.30pt", "2.5cm", "50%"): đổi về số như dạng thường.
     static QString measure(const QString &element, const QString &attr, const QString &value) {
@@ -1833,8 +1835,10 @@ struct Reader {
                 }
                 cur.appendChild(e);
                 cur = e;
-            } else if (t == QXmlStreamReader::EndElement) { cur = cur.parentNode(); level--; }
-            else if (t == QXmlStreamReader::Characters && !cur.isDocument())
+            } else if (t == QXmlStreamReader::EndElement) {
+                cur = cur.parentNode();
+                if (--level == 0) return true;  // bỏ qua rác nằm sau thẻ gốc
+            } else if (t == QXmlStreamReader::Characters && !cur.isDocument())
                 cur.appendChild(x.createTextNode(sr.text().toString()));
         }
         if (!sr.hasError()) return true;
@@ -1889,7 +1893,7 @@ struct Reader {
                 else if (e.hasAttribute("w:ascii")) c.font = e.attribute("w:ascii");
             } else if (t == "w:b") c.bold = on(e);
             else if (t == "w:i") c.italic = on(e);
-            else if (t == "w:u") c.underline = val(e) != "none";
+            else if (t == "w:u") { if (!val(e).isEmpty()) c.underline = val(e) != "none"; }  // chỉ ghi màu, không ghi kiểu: Word không gạch
             else if (t == "w:strike") c.strike = on(e);
             else if (t == "w:dstrike") { if (on(e)) c.strike = true; c.rExtra += xmlOf(e); }  // val=0: tắt gạch đôi của kiểu, vẫn phải giữ
             else if (t == "w:caps" || t == "w:smallCaps") {
@@ -1919,10 +1923,17 @@ struct Reader {
             else if (t == "w:spacing") {
                 if (e.hasAttribute("w:before")) f.before = pt(e.attribute("w:before"));
                 if (e.hasAttribute("w:after")) f.after = pt(e.attribute("w:after"));
+                // khoảng cách theo số dòng (1/100 dòng): chỉ dùng khi Word không ghi kèm số đo đã tính sẵn
+                if (const double n = e.attribute("w:beforeLines").toDouble(); n > 0) f.before = qMin(n, 2000.0) / 100 * linePt;
+                if (const double n = e.attribute("w:afterLines").toDouble(); n > 0) f.after = qMin(n, 2000.0) / 100 * linePt;
                 // giãn đoạn "tự động" (tài liệu gốc từ web): Word dùng 14 pt
                 auto automatic = [&](const char *n) { const QString v = e.attribute(n); return v == "1" || v == "on" || v == "true"; };
                 if (automatic("w:beforeAutospacing")) f.before = 14;
                 if (automatic("w:afterAutospacing")) f.after = 14;
+                // đoạn tắt "tự động" do kiểu đặt: trở về khoảng cách thường
+                auto off = [&](const char *n) { return e.hasAttribute(n) && !automatic(n); };
+                if (off("w:beforeAutospacing") && !e.hasAttribute("w:before") && f.before == 14) f.before = 0;
+                if (off("w:afterAutospacing") && !e.hasAttribute("w:after") && f.after == 14) f.after = 0;
                 if (e.hasAttribute("w:line")) {
                     // thiếu lineRule thì theo kiểu; số âm nghĩa là "đúng" với giá trị tuyệt đối
                     QString rule = e.attribute("w:lineRule", f.lineRule == 1 ? "exact" : f.lineRule == 2 ? "atLeast" : "auto");
@@ -1938,6 +1949,9 @@ struct Reader {
                 if (e.hasAttribute("w:hanging")) f.firstLine = -pt(e.attribute("w:hanging"));
                 if (e.hasAttribute("w:right")) f.indentRight = pt(e.attribute("w:right"));
                 if (e.hasAttribute("w:end")) f.indentRight = pt(e.attribute("w:end"));
+            } else if (t == "w:numPr" && kid(e, "w:numId").isNull()) {
+                // chỉ đổi cấp: danh sách vẫn là của kiểu cha
+                if (const int lv = val(kid(e, "w:ilvl")).toInt(); lv >= 0 && lv <= 8) f.level = lv;
             } else if (t == "w:numPr") {
                 QString id = val(kid(e, "w:numId"));
                 const bool off = val(kid(e, "w:ilvl")).toInt() > 8;  // cấp 9 trở lên: Word không đánh số
@@ -1961,7 +1975,7 @@ struct Reader {
                     const double pos = pt(s.attribute("w:pos"));
                     stops.removeIf([&](const QString &old) { return qAbs(old.section(',', 0, 0).toDouble() - pos) < 0.5; });
                     const QString kind = val(s);
-                    if (kind == "clear" || kind == "bar" || kind == "num") continue;
+                    if (kind == "clear" || kind == "bar") continue;
                     stops << QString("%1,%2,%3").arg(pos).arg(kind, s.attribute("w:leader", "none"));
                 }
                 f.tabs = stops.join(';');
@@ -1983,7 +1997,9 @@ struct Reader {
     }
     QList<QDomElement> chain(QString id) {
         QList<QDomElement> c;
+        const QString own = styles.value(id).attribute("w:type", "paragraph");
         for (int i = 0; i < 20 && styles.contains(id); i++) {
+            if (styles[id].attribute("w:type", "paragraph") != own) break;  // basedOn khác loại kiểu: Word bỏ qua
             c.prepend(styles[id]);
             id = val(kid(styles[id], "w:basedOn"));
         }
@@ -2022,8 +2038,17 @@ struct Reader {
             QStringList lines;
             for (auto p = kid(n, "w:p"); !p.isNull(); p = p.nextSiblingElement("w:p")) {
                 QString line;
-                auto ts = p.elementsByTagName("w:t");
-                for (int j = 0; j < ts.size(); j++) line += ts.at(j).toElement().text();
+                // chữ, tab và ngắt dòng trong cước chú, theo đúng thứ tự
+                std::function<void(const QDomElement &)> walk = [&](const QDomElement &e) {
+                    for (auto c = e.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
+                        const QString t = c.tagName();
+                        if (t == "w:t") line += c.text();
+                        else if (t == "w:tab") line += '\t';
+                        else if ((t == "w:br" && c.attribute("w:type", "textWrapping") == "textWrapping") || t == "w:cr") line += '\n';
+                        else if (t != "w:pPr" && t != "w:rPr" && t != "w:del" && t != "mc:Fallback") walk(c);
+                    }
+                };
+                walk(p);
                 lines << line;
             }
             const int id = base + n.attribute("w:id").toInt();
@@ -2056,6 +2081,9 @@ struct Reader {
             QHash<QString, QVector<ListLevel>> levels;
             auto readLevel = [&](const QDomElement &lvl, ListLevel &l) {
                 if (!kid(lvl, "w:numFmt").isNull()) l.fmt = val(kid(lvl, "w:numFmt"));
+                // kiểu số tự đặt ("001, 002, 003, ...") nằm trong mc:Choice
+                if (const QDomElement f = kid(kid(kid(lvl, "mc:AlternateContent"), "mc:Choice"), "w:numFmt"); val(f) == "custom")
+                    l.fmt = "custom:" + f.attribute("w:format").section(',', 0, 0).trimmed();
                 if (!kid(lvl, "w:lvlText").isNull()) l.text = val(kid(lvl, "w:lvlText"));
                 if (!kid(lvl, "w:start").isNull()) l.start = val(kid(lvl, "w:start")).toInt();
                 if (!kid(lvl, "w:suff").isNull()) l.suff = val(kid(lvl, "w:suff")) == "space" ? 1 : val(kid(lvl, "w:suff")) == "nothing" ? 2 : 0;
@@ -2094,6 +2122,7 @@ struct Reader {
                     const int i = qBound(0, o.attribute("w:ilvl").toInt(), 8);
                     if (!kid(o, "w:lvl").isNull()) readLevel(kid(o, "w:lvl"), def.levels[i]);
                     if (!kid(o, "w:startOverride").isNull()) def.restart[i] = val(kid(o, "w:startOverride")).toInt();
+                    else if (o.firstChildElement().isNull()) def.restart[i] = 0;  // lvlOverride rỗng: Word đếm lại từ 0 (đối chiếu PDF của Word)
                 }
                 d.lists[id] = def;
             }
@@ -2206,6 +2235,13 @@ struct Reader {
         src.base = base;
         src.styles = d.styleDefs;
         src.styles.insert(QString(""), d.styleDefs.value(defStyle.isEmpty() ? QString(styleId(Normal)) : defStyle));
+        for (auto it = styles.cbegin(); it != styles.cend(); ++it) {  // kiểu ký tự (Strong...) cho chữ trong hộp
+            if (it.value().attribute("w:type") != "character" || src.styles.contains(it.key())) continue;
+            StyleDef c;
+            c.chr.size = 0;
+            for (auto &st : chain(it.key())) rProps(kid(st, "w:rPr"), c.chr);
+            src.styles.insert(it.key(), c);
+        }
         return src;
     }
     void collectImages(const QDomElement &dr) {
@@ -2222,8 +2258,13 @@ struct Reader {
             for (int k = 0; k < charts.size() && k < 8 && !ext.isEmpty(); k++) {
                 const QString id = charts.at(k).toElement().attribute("r:id"), target = rels.value(id);
                 if (target.isEmpty()) continue;
-                const QSizeF size(ext.at(0).toElement().attribute("cx").toDouble() / 12700,
-                                  ext.at(0).toElement().attribute("cy").toDouble() / 12700);
+                QDomElement own = ext.at(0).toElement();  // biểu đồ trong hộp chữ: cỡ của chính nó, không phải cỡ hộp
+                for (QDomNode n = charts.at(k).parentNode(); !n.isNull(); n = n.parentNode())
+                    if (const QString tag = n.toElement().tagName(); tag == "wp:inline" || tag == "wp:anchor") {
+                        if (const QDomElement e = kid(n.toElement(), "wp:extent"); !e.isNull()) own = e;
+                        break;
+                    }
+                const QSizeF size(own.attribute("cx").toDouble() / 12700, own.attribute("cy").toDouble() / 12700);
                 const QImage img = renderChart(z.value(target.startsWith('/') ? target.mid(1) : "word/" + target),
                        z.value("word/theme/theme1.xml"), size);
                 if (!img.isNull()) {
@@ -2503,7 +2544,7 @@ struct Reader {
             else if (!mine.contains(e.tagName()) || (e.tagName() == "w:pageBreakBefore" && (inCell || !on(e)))) pf.pExtra += xmlOf(e);
         }
         pf.orig = paraOrig(pf, ppr);
-        if ((pf.border || !pf.bdr.isEmpty()) && kid(ppr, "w:pBdr").isNull()) pf.bdr = "style";  // viền đến từ kiểu: không chép thẳng vào đoạn
+        if ((pf.border || !pf.bdr.isEmpty()) && kid(ppr, "w:pBdr").isNull()) if (!pf.bdr.startsWith("style")) pf.bdr.prepend("style");  // viền đến từ kiểu: không chép thẳng vào đoạn, nhưng giữ độ dày, khoảng cách để dàn trang
         CharFmt mark = base;
         mark.rExtra.clear();
         rProps(kid(ppr, "w:rPr"), mark);
@@ -2592,6 +2633,7 @@ struct Reader {
                     rProps(rpr, c);
                     c.orig = charOrig(c, rpr);
                     c.link = link;
+                    c.fileLink = !link.isEmpty();
                     c.hAttrs = link.isEmpty() ? QString() : curLink;
                     c.comment = openComment;
                     c.rAttrs = extAttrs(e);
@@ -2606,7 +2648,21 @@ struct Reader {
                             if (!rangedComments.contains(x.attribute("w:id"))) keep(head + xmlOf(x) + "</w:r>", QString(), c);
                             continue;
                         }
-                        if (n == "w:t" || (n == "w:delText" && curRev.startsWith('d'))) cur.insert(cur.len(), x.text(), f);
+                        if (n == "w:t" || (n == "w:delText" && curRev.startsWith('d')))
+                            // ký tự U+2028/2029 nằm trong chữ: Word không xuống dòng (xuống dòng thật là w:br)
+                            cur.insert(cur.len(), x.text().replace(QChar(0x2028), QChar(0x200B)).replace(QChar(0x2029), QChar(0x200B)), f);
+                        else if (n == "w:ptab") {  // tab căn theo lề (đầu/cuối trang): giữ nguyên thẻ, hiện như một tab có điểm dừng tương ứng
+                            const QString al = x.attribute("w:alignment");
+                            if (al == "center" || al == "right") {
+                                const double at = al == "center" ? d.page.textW() / 2 : d.page.textW();
+                                QStringList stops = cur.pf.tabs.split(';', Qt::SkipEmptyParts);
+                                stops.removeIf([&](const QString &old) { return qAbs(old.section(',', 0, 0).toDouble() - at) < 24; });
+                                stops << QString("%1,%2,%3").arg(at).arg(al, x.attribute("w:leader", "none"));
+                                std::sort(stops.begin(), stops.end(), [](const QString &a, const QString &b) { return a.section(',', 0, 0).toDouble() < b.section(',', 0, 0).toDouble(); });
+                                cur.pf.tabs = stops.join(';');
+                            }
+                            keep(head + xmlOf(x) + "</w:r>", "\t", c);
+                        }
                         else if (n == "w:tab") cur.insert(cur.len(), "\t", f);
                         else if (n == "w:noBreakHyphen") cur.insert(cur.len(), QString(QChar(0x2011)), f);
                         else if (n == "w:softHyphen") cur.insert(cur.len(), QString(QChar(0x00AD)), f);
@@ -2620,13 +2676,19 @@ struct Reader {
                         } else if (n == "w:br" || n == "w:cr") cur.insert(cur.len(), QString(QChar::LineSeparator), f);
                         else if (n == "w:drawing" || n == "mc:AlternateContent") {
                             QDomElement dr = n == "w:drawing" ? x : kid(kid(x, "mc:Choice"), "w:drawing");
+                            if (n == "mc:AlternateContent" && kid(x, "mc:Choice").attribute("Requires").startsWith("cx")) {  // biểu đồ kiểu 2014: chưa vẽ được, lấy ảnh dự phòng
+                                const QDomElement spare = kid(kid(x, "mc:Fallback"), "w:drawing");
+                                if (!spare.isNull() && !spare.elementsByTagName("a:blip").isEmpty()) dr = spare;
+                            }
                             const bool known = !dr.isNull() && (!dr.elementsByTagName("a:blip").isEmpty() || !dr.elementsByTagName("wps:wsp").isEmpty()) &&
                                                dr.elementsByTagName("wpg:wgp").isEmpty();
                             const bool anchored = !dr.isNull() && !dr.elementsByTagName("wp:anchor").isEmpty();
                             collectImages(dr);
                             const bool floatingGraphic = anchored && !inCell && canDrawGraphic(dr);
                             // hình nằm giữa câu chữ thì giữ trong dòng, không tách đoạn
-                            if (!floatingGraphic && (!known || inCell || (!anchored && (!textless || inlineDrawings > 1)))) {
+                            // đầu/chân trang: hình được phím Tab đẩy sang giữa hoặc phải phải nằm trong dòng mới giữ đúng chỗ
+                            const bool tabbed = inHf && !anchored && pf.align == 0 && cur.text.contains('\t');
+                            if (!floatingGraphic && (!known || inCell || tabbed || (!anchored && (!textless || inlineDrawings > 1)))) {
                                 keep(head + xmlOf(x) + "</w:r>", QString(QChar(0x25A3)), c);
                                 continue;
                             }
@@ -2997,6 +3059,11 @@ struct Reader {
                 if (top) pending += xmlOf(e);
                 continue;
             }
+            // Dấu ngắt kiểu (w:specVanish): Word in đoạn sau nối tiếp trên cùng dòng. Gộp hai đoạn làm một,
+            // chỗ nối là một ký tự ẩn giữ XML để lúc ghi tách lại y như cũ.
+            const QDomElement prior = e.previousSiblingElement();
+            const bool joins = t == "w:p" && prior.tagName() == "w:p" && !kid(kid(kid(prior, "w:pPr"), "w:rPr"), "w:specVanish").isNull() &&
+                               kid(kid(prior, "w:pPr"), "w:sectPr").isNull() && kid(kid(e, "w:pPr"), "w:sectPr").isNull();
             if (t == "w:p") for (Block b : paragraph(e)) {
                 if (capLines && b.kind == Block::Text) {
                     Para &p = b.para;
@@ -3018,6 +3085,15 @@ struct Reader {
                 d.blocks << b;
             }
             else if (t == "w:tbl") table(e);
+            if (joins && before > 0 && d.blocks.size() > before && d.blocks[before - 1].kind == Block::Text && d.blocks[before].kind == Block::Text) {
+                Para &a = d.blocks[before - 1].para;
+                const Para next = d.blocks.takeAt(before).para;
+                CharFmt c = d.formats[a.endFmt];
+                const QDomElement ppr = kid(e, "w:pPr");
+                c.raw = "</w:p><w:p>" + (ppr.isNull() ? QString() : xmlOf(ppr));
+                a.insert(a.len(), QString(TOKEN), d.intern(c));
+                for (int i = 0; i < next.len(); i++) a.insert(a.len(), QString(next.text[i]), next.fmt[i]);
+            }
             else if (t == "w:sdt") {
                 body(kid(e, "w:sdtContent"), false);
                 const QString sdt = QString::number(++sdts) + QChar(1) + sdtHead(e);
@@ -3037,6 +3113,28 @@ struct Reader {
         if (top && !pending.isEmpty() && !d.blocks.isEmpty()) {
             const int last = d.blocks.size() - 1;
             if (d.blocks[last].groupSize == 1) d.blocks[last].raw += pending;
+        }
+    }
+    void noteLooks() {  // cỡ chữ cước chú: mặc định → kiểu đoạn → định dạng trực tiếp của chữ đầu tiên
+        for (auto it = d.noteRaw.cbegin(); it != d.noteRaw.cend(); ++it) {
+            QDomDocument x;
+            if (!x.setContent("<x>" + it.value() + "</x>")) continue;
+            const auto runs = x.elementsByTagName("w:t");
+            if (runs.isEmpty()) continue;
+            const QDomElement run = runs.at(0).parentNode().toElement(), para = run.parentNode().toElement();
+            CharFmt c;
+            c.font = "Times New Roman"; c.size = 10;  // tệp không khai cỡ chữ thì Word dùng 10
+            rProps(defR, c);
+            const QString sid = val(kid(kid(para, "w:pPr"), "w:pStyle"));
+            for (auto &st : chain(sid.isEmpty() ? defStyle : sid)) rProps(kid(st, "w:rPr"), c);
+            rProps(kid(run, "w:rPr"), c);
+            d.noteLook[it.key()] = {c.font, c.size};
+            ParaFmt pf;
+            pf.before = pf.after = 0;
+            pProps(defP, pf);
+            for (auto &st : chain(sid.isEmpty() ? defStyle : sid)) pProps(kid(st, "w:pPr"), pf);
+            pProps(kid(para, "w:pPr"), pf);
+            d.noteSpace[it.key()] = qBound(0.0, double(pf.before + pf.after), 36.0);
         }
     }
     void readTheme() {  // suy ra bộ định dạng từ kiểu Normal và Heading 1
@@ -3062,12 +3160,22 @@ struct Reader {
         static const QRegularExpression word("^\\s*(\\w+)\\s*(?:\"([^\"]*)\"|([^\\s\\\\]+))?");
         const auto m = word.match(code);
         const QString k = m.captured(1).toUpper();
-        if (k == "PAGE") return QChar(0xE000);
+        if (k == "PAGE") {  // công tắc \* định dạng riêng của trường thắng định dạng số trang của phân đoạn
+            static const QRegularExpression as("\\\\\\*\\s*(roman|alphabetic|arabic)\\b", QRegularExpression::CaseInsensitiveOption);
+            const QString how = as.match(code).captured(1);
+            if (how.compare("arabic", Qt::CaseInsensitive) == 0) return QChar(0xE009);
+            if (how.compare("roman", Qt::CaseInsensitive) == 0) return QChar(how == "ROMAN" || how == "Roman" ? 0xE006 : 0xE005);
+            if (!how.isEmpty()) return QChar(how == "ALPHABETIC" || how == "Alphabetic" ? 0xE008 : 0xE007);
+            return QChar(0xE000);
+        }
         if (k == "NUMPAGES") return QChar(0xE001);
         if (k == "SECTION") return QChar(0xE003);
         if (k == "SECTIONPAGES") return QChar(0xE004);
-        const QString name = m.captured(2) + m.captured(3);
+        QString name = m.captured(2) + m.captured(3);
         if (k != "STYLEREF" || name.isEmpty() || d.styleRefs.size() > 200) return QChar();
+        // \n, \r, \w: lấy số thứ tự của đề mục chứ không lấy chữ
+        static const QRegularExpression numberOnly("\\\\[nrw](\\s|$)");
+        if (code.contains(numberOnly)) name += QChar(1);
         if (!d.styleRefs.contains(name)) d.styleRefs << name;
         return QChar(ushort(0xE100 + d.styleRefs.indexOf(name)));
     }
@@ -3095,7 +3203,10 @@ struct Reader {
                     if (st.state == 1 && !markOf(st.instr).isNull()) { st.instrFmt.raw.clear(); q.insert(q.len(), QString(markOf(st.instr)), d.intern(st.instrFmt)); }
                     st.state = 0;
                 }
-                continue;
+                // tab căn lề, ký hiệu: vẫn là chữ nhìn thấy ở đầu/cuối trang
+                if (!raw.contains("<w:ptab ") && !raw.contains("<w:sym ")) continue;
+                f.raw.clear();
+                if (st.state == 1) continue;
             }
             if (st.state == 2 && !st.mark.isNull()) continue;
             if (f.rev.startsWith('d')) continue;
@@ -3117,6 +3228,7 @@ struct Reader {
             jc.setAttribute("w:val", side == "center" ? "center" : "right");
         }
     }
+    bool inHf = false;  // đang đọc đầu/chân trang
     std::shared_ptr<const Doc> hfDoc(const QString &file) {
         const QByteArray raw = z.value("word/" + file);
         // cả đầu/cuối trang nhiều đoạn (dù để trống): chiều cao của nó đẩy thân văn bản
@@ -3125,6 +3237,7 @@ struct Reader {
         auto out = std::make_shared<Doc>();
         Reader sub{*out, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
         sub.z = z;
+        sub.inHf = true;
         if (!sub.parse(sub.docX, "word/" + file)) return nullptr;
         sub.readRels("word/_rels/" + file + ".rels");
         alignFrames(sub.docX);
@@ -3143,7 +3256,7 @@ struct Reader {
         return out;
     }
     // Đoạn văn đầu/cuối trang để hiển thị: trường PAGE, NUMPAGES đổi thành ký tự đại diện
-    QVector<Para> hfParas(const QString &file) {
+    QVector<Para> hfParas(const QString &file, bool foot) {
         QDomDocument x;
         QVector<Para> out;
         if (!parse(x, "word/" + file)) return out;
@@ -3165,7 +3278,12 @@ struct Reader {
             }
         }
         notes = warned;
-        while (!out.isEmpty() && out.last().text.trimmed().isEmpty() && !out.last().pf.border && !out.last().pf.hr) out.removeLast();
+        // chân trang neo theo đáy nên đoạn trống ở cuối vẫn chiếm chỗ (trừ khi cả phần chẳng có gì)
+        auto blank = [](const Para &p) { return p.text.trimmed().isEmpty() && !p.pf.border && !p.pf.hr; };
+        // đoạn trong khung (w:framePr, số trang kiểu Trung) nổi lên, không chiếm chỗ: đoạn trống theo sau cũng không tính thêm
+        const bool framed = std::any_of(out.cbegin(), out.cend(), [](const Para &p) { return p.pf.pExtra.contains(QLatin1String("<w:framePr ")); });
+        if (foot && std::all_of(out.cbegin(), out.cend(), blank)) out.clear();
+        while ((!foot || framed) && !out.isEmpty() && blank(out.last())) out.removeLast();
         return out;
     }
     QString hfText(const QString &file, bool *num) {
@@ -3262,19 +3380,24 @@ static void canonicalPrefixes(QHash<QString, QByteArray> &z) {
     static const QRegularExpression decl("\\sxmlns(?::([\\w.-]+))?=\"([^\"]*)\"");
     for (auto it = z.begin(); it != z.end(); ++it) {
         if (!it.key().startsWith("word/") || !it.key().endsWith(".xml")) continue;
-        const QString head = QString::fromUtf8(it.value().left(6000));
-        QHash<QString, QString> rename;  // tiền tố đang dùng -> tiền tố chuẩn
-        for (auto m = decl.globalMatch(head); m.hasNext();) {
+        const QString x = QString::fromUtf8(it.value());
+        // xét cả khai báo nằm sâu trong thân tệp (có thư viện khai lại ngay trên từng thẻ)
+        QHash<QString, QSet<QString>> uris;
+        for (auto m = decl.globalMatch(x); m.hasNext();) {
             const auto d = m.next();
-            for (const auto &c : canon)
-                if (d.captured(2) == QLatin1String(c.first) && d.captured(1) != QLatin1String(c.second)) rename.insert(d.captured(1), c.second);
+            uris[d.captured(1)].insert(d.captured(2));
+        }
+        QHash<QString, QString> rename;  // tiền tố đang dùng -> tiền tố chuẩn
+        for (auto u = uris.cbegin(); u != uris.cend(); ++u) {
+            if (u->size() != 1) continue;  // một tiền tố mang hai nghĩa: để nguyên cho an toàn
+            const QString uri = *u->cbegin();
+            for (const auto &c : canon) {
+                if (uri != QLatin1String(c.first) || u.key() == QLatin1String(c.second)) continue;
+                const QSet<QString> taken = uris.value(c.second);
+                if (taken.isEmpty() || (taken.size() == 1 && taken.contains(uri))) rename.insert(u.key(), c.second);
+            }
         }
         if (rename.isEmpty()) continue;
-        // tiền tố chuẩn đã được khai cho nơi khác, hay khai trùng hai kiểu: để nguyên cho an toàn
-        for (auto r = rename.begin(); r != rename.end();)
-            if (head.contains("xmlns:" + r.value() + "=")) r = rename.erase(r); else ++r;
-        if (rename.isEmpty()) continue;
-        const QString x = QString::fromUtf8(it.value());
         QString out;
         out.reserve(x.size() + x.size() / 8);
         for (int i = 0, n = x.size(); i < n;) {
@@ -3303,6 +3426,7 @@ static void canonicalPrefixes(QHash<QString, QByteArray> &z) {
                 else out += !attribute && rename.contains(QString()) ? rename.value(QString()) + ':' + full : full;
             };
             name(false);
+            QSet<QString> declared;  // đổi tiền tố có thể làm một thẻ khai cùng một tên hai lần: bỏ bản sau
             while (j < n && x[j] != '>') {
                 if (x[j] == '"' || x[j] == '\'') {
                     const int e = x.indexOf(x[j], j + 1);
@@ -3310,7 +3434,19 @@ static void canonicalPrefixes(QHash<QString, QByteArray> &z) {
                     out += QStringView(x).mid(j, stop - j);
                     j = stop;
                 } else if (x[j].isSpace() || x[j] == '/' || x[j] == '=') out += x[j++];
-                else name(true);
+                else {
+                    const qsizetype before = out.size();
+                    name(true);
+                    const QString attr = out.mid(before);
+                    if (!attr.startsWith(QLatin1String("xmlns"))) continue;
+                    if (!declared.contains(attr)) { declared.insert(attr); continue; }
+                    const int quote = x.indexOf('=', j), from = quote < 0 ? -1 : quote + 1;
+                    if (from < 0 || from >= n || (x[from] != '"' && x[from] != '\'')) continue;
+                    const int e = x.indexOf(x[from], from + 1);
+                    if (e < 0) continue;
+                    out.truncate(before);
+                    j = e + 1;
+                }
             }
             if (j < n) out += x[j++];
             i = j;
@@ -3372,6 +3508,13 @@ bool loadDocx(Doc &out, const QString &path, QStringList *notes, bool *ours, QSt
     if (ours) *ours = appXml.contains("<Application>TrangDocx</Application>") || appXml.contains("<!--TrangDocx-->") || appXml.contains("<Application>TrangVan</Application>");
     r.readRels("word/_rels/document.xml.rels");
     substituteFonts(r.z.value("word/fontTable.xml"), r.z.value("word/styles.xml"), r.z.value("word/document.xml"));
+    {
+        static const QRegularExpression grid("<w:docGrid\\b[^>]*w:linePitch=\"(\\d+)\"");
+        const QByteArray doc = r.z.value("word/document.xml");
+        const qsizetype at = doc.lastIndexOf("<w:docGrid");
+        const auto m = grid.match(QString::fromUtf8(at < 0 ? QByteArray() : doc.mid(at, 200)));
+        if (m.hasMatch() && doc.mid(at, 200).contains("w:type=")) r.linePt = qBound(6.0, m.captured(1).toDouble() / 20, 60.0);
+    }
     r.setup();
     d.blocks.clear();
     const BoxListScope boxScope(&d.lists);  // hộp chữ được vẽ ngay khi đọc
@@ -3403,7 +3546,10 @@ bool loadDocx(Doc &out, const QString &path, QStringList *notes, bool *ours, QSt
     if (d.page.textW() < 72 || d.page.h - d.page.top - d.page.bottom < 72) d.page = PageSetup();
     d.diffFirst = !kid(s, "w:titlePg").isNull();
     d.page.columns = qBound(1, val(kid(s, "w:cols"), "w:num").toInt(), 3);
-    d.page.lineNumbers = !kid(s, "w:lnNumType").isNull();
+    d.page.lineNumbers = !kid(s, "w:lnNumType").isNull() && kid(s, "w:lnNumType").attribute("w:countBy") != "0";
+    d.page.lineNumbersRun = kid(s, "w:lnNumType").attribute("w:restart") == "continuous";
+    d.page.lineNumberStart = qBound(0, kid(s, "w:lnNumType").attribute("w:start").toInt(), 32767);
+    d.page.lineNumberBy = qBound(1, kid(s, "w:lnNumType").attribute("w:countBy", "1").toInt(), 100);
     {
         d.page.border = false;  // w:pgBorders rỗng hoặc chỉ khai "none" thì không có viền
         const QDomElement borders = kid(s, "w:pgBorders");
@@ -3414,7 +3560,7 @@ bool loadDocx(Doc &out, const QString &path, QStringList *notes, bool *ours, QSt
             d.page.borderWidth = qBound(0.25, e.attribute("w:sz", "4").toDouble() / 8, 12.0);
             d.page.borderSpace = qBound(0.0, e.attribute("w:space", "24").toDouble(), 100.0);
             d.page.borderFromPage = borders.attribute("w:offsetFrom") == "page";
-            d.page.borderKind = val(e).startsWith("dash") ? 1 : val(e).startsWith("dot") ? 2 : val(e) == "double" ? 3 : 0;
+            d.page.borderKind = pageBorderKind(val(e));
         }
     }
     d.page.color = rgb(val(kid(r.docX.documentElement(), "w:background"), "w:color"));
@@ -3432,14 +3578,16 @@ bool loadDocx(Doc &out, const QString &path, QStringList *notes, bool *ours, QSt
         const auto all = body.elementsByTagName("w:sectPr");
         for (int i = all.size() - 1; i >= 0; i--) take(all.at(i).toElement());
     }
+    // quan hệ ghi đường dẫn tuyệt đối ("/word/footer1.xml", kiểu Open XML SDK) thì đổi về tương đối
+    auto part = [](const QString &t) { return t.startsWith(QLatin1String("/word/")) ? t.mid(6) : t; };
     for (const QDomElement &e : refs) {
         bool h = e.tagName() == "w:headerReference", ft = e.tagName() == "w:footerReference";
         if (!h && !ft) continue;
         if (e.attribute("w:type") != "default") continue;  // phần trang đầu, trang chẵn chỉ dùng để hiển thị (hfParts)
         bool num = false;
-        QString t = r.hfText(r.rels.value(e.attribute("r:id")), &num);
+        QString t = r.hfText(part(r.rels.value(e.attribute("r:id"))), &num);
         (h ? d.header : d.footer) = t;
-        (h ? d.headerParas : d.footerParas) = r.hfParas(r.rels.value(e.attribute("r:id")));
+        (h ? d.headerParas : d.footerParas) = r.hfParas(part(r.rels.value(e.attribute("r:id"))), !h);
         if (num) d.pageNum = h ? 1 : 2;
     }
     {  // mọi phần đầu/cuối trang, để hiển thị đúng theo trang đầu, trang chẵn và từng phân đoạn
@@ -3448,10 +3596,10 @@ bool loadDocx(Doc &out, const QString &path, QStringList *notes, bool *ours, QSt
         for (int i = 0; i < h.size(); i++) all << h.at(i).toElement();
         for (int i = 0; i < ft.size(); i++) all << ft.at(i).toElement();
         for (const QDomElement &e : std::as_const(all)) {
-            const QString id = e.attribute("r:id"), file = r.rels.value(id);
+            const QString id = e.attribute("r:id"), file = part(r.rels.value(id));
             if (id.isEmpty() || file.isEmpty() || d.hfParts.contains(id) || d.hfParts.size() > 300) continue;
             HfPart part;
-            part.paras = r.hfParas(file);
+            part.paras = r.hfParas(file, e.tagName() == "w:footerReference");
             part.watermark = r.z.value("word/" + file).contains("v:textpath");
             part.rich = r.hfDoc(file);
             d.hfParts.insert(id, part);
@@ -3466,6 +3614,14 @@ bool loadDocx(Doc &out, const QString &path, QStringList *notes, bool *ours, QSt
     {
         QDomDocument st;
         if (r.parse(st, "word/settings.xml")) {
+            const QDomElement mm = kid(st.documentElement(), "w:mirrorMargins");
+            d.mirrorMargins = !mm.isNull() && on(mm);
+            d.keepBreakSpace = true;
+            const QDomElement compat = kid(st.documentElement(), "w:compat");
+            for (auto e = compat.firstChildElement("w:compatSetting"); !e.isNull(); e = e.nextSiblingElement("w:compatSetting"))
+                if (e.attribute("w:name") == "compatibilityMode") d.keepBreakSpace = e.attribute("w:val").toInt() < 15;
+            const QDomElement html = kid(compat, "w:doNotUseHTMLParagraphAutoSpacing");
+            d.sumSpacing = !html.isNull() && on(html) && d.keepBreakSpace;  // chỉ chế độ cũ (đã đối chiếu với Word ở chế độ 11)
             d.evenOdd = !kid(st.documentElement(), "w:evenAndOddHeaders").isNull() && on(kid(st.documentElement(), "w:evenAndOddHeaders"));
             const QDomElement tr = kid(st.documentElement(), "w:trackRevisions");
             d.tracking = !tr.isNull() && on(tr);
@@ -3479,12 +3635,20 @@ bool loadDocx(Doc &out, const QString &path, QStringList *notes, bool *ours, QSt
         static const QRegularExpression re("<w:document\\b([^>]*)>");
         d.rootAttrs = re.match(QString::fromUtf8(r.z.value("word/document.xml"))).captured(1).trimmed();
         if (!d.rootAttrs.isEmpty()) d.rootAttrs.prepend(' ');
+        // không gian tên khai ở w:body (không phải gốc): chuyển lên gốc, kẻo lưu ra tiền tố chưa khai báo
+        static const QRegularExpression bodyTag("<w:body\\s([^>]*)>"), decl("xmlns:([\\w.-]+)=\"[^\"]*\"");
+        const QString onBody = bodyTag.match(QString::fromUtf8(r.z.value("word/document.xml").left(20000))).captured(1);
+        for (auto it = decl.globalMatch(onBody); it.hasNext();) {
+            const auto m = it.next();
+            if (!d.rootAttrs.contains("xmlns:" + m.captured(1) + "=")) d.rootAttrs += ' ' + m.captured(0);
+        }
     }
     if (!s.isNull()) {
         const QString x = xmlOf(s);
         const int a = x.indexOf('>'), b = x.lastIndexOf("</w:sectPr>");
         if (b > a) d.sectRaw = x.mid(a + 1, b - a - 1).trimmed();
     }
+    r.noteLooks();
     d.renumber();
     if (!r.sharedComments.isEmpty()) {  // vùng không còn chữ riêng (bị vùng khác phủ kín) đi kèm vùng có chữ
         QSet<int> own;

@@ -371,6 +371,8 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
             se.noLine = !kid(ln, "a:noFill").isNull();
             const int idx = valOf(s, "c:idx", QString::number(colorIndex)).toInt();
             colorIndex++;
+            // đường, tán xạ: nét lấy màu a:ln, không nói thì màu chủ đề; a:solidFill của chuỗi không tô nét (như Word)
+            if (gr.kind == "line") se.color = se.line;
             if (!se.color.isValid()) se.color = se.line.isValid() && (gr.kind == "line" || gr.kind == "scatter" || gr.kind == "radar") ? se.line : pal.accent(qMax(0, idx));
             se.marker = valOf(kid(s, "c:marker"), "c:symbol") != "none" && (gr.kind == "scatter" || !kid(s, "c:marker").isNull() || valOf(g, "c:marker") == "1");
             for (QDomElement p = kid(s, "c:dPt"); !p.isNull(); p = p.nextSiblingElement("c:dPt")) {

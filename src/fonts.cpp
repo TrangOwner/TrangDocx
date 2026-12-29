@@ -21,6 +21,7 @@ QString stand(const QString &name, const QString &family, const QSet<QString> &h
             if (n.contains(QString::fromUtf8(w))) return true;
         return false;
     };
+    if (has({"verdana"})) return pick({"DejaVu Sans", "Liberation Sans"});  // cùng người vẽ, bề rộng gần khớp
     if (has({"comic sans"})) return pick({"Comic Relief", "Comic Neue", "Liberation Sans"});
     if (has({"century gothic", "avant garde"})) return pick({"TeX Gyre Adventor", "Liberation Sans"});
     if (has({"book antiqua", "palatino"})) return pick({"TeX Gyre Pagella", "Liberation Serif"});
@@ -41,7 +42,7 @@ double windowsLine(const QString &name) {
         {"century gothic", 1.226}, {"comic sans ms", 1.393}, {"verdana", 1.215}, {"tahoma", 1.207}, {"trebuchet ms", 1.161},
         {"georgia", 1.136}, {"segoe ui", 1.330}, {"segoe ui light", 1.330}, {"segoe ui semibold", 1.330}, {"book antiqua", 1.250},
         {"palatino linotype", 1.348}, {"bookman old style", 1.172}, {"century schoolbook", 1.200}, {"garamond", 1.125},
-        {"gill sans mt", 1.163}, {"franklin gothic book", 1.133}, {"lucida sans unicode", 1.536}, {"lucida sans", 1.165},
+        {"gill sans mt", 1.163}, {"arial black", 1.410}, {"franklin gothic book", 1.133}, {"lucida sans unicode", 1.536}, {"lucida sans", 1.165},
         {"calibri", 1.221}, {"calibri light", 1.221}, {"cambria", 1.172}, {"consolas", 1.171}, {"candara", 1.221}, {"corbel", 1.221},
         {"constantia", 1.221}, {"arial", 1.150}, {"arial narrow", 1.148}, {"helvetica", 1.150}, {"times new roman", 1.150},
         {"courier new", 1.133}, {"century", 1.200}, {"lato", 1.200}, {"open sans", 1.362}, {"roboto", 1.172}, {"montserrat", 1.219}};
@@ -61,9 +62,15 @@ void substituteFonts(const QByteArray &fontTable, const QByteArray &styles, cons
     QHash<QString, QString> names;  // tên phông -> họ (roman, swiss, modern)
     static const QRegularExpression entry("<w:font\\b[^>]*w:name=\"([^\"]+)\"[^>]*?(?:/>|>(.*?)</w:font>)", QRegularExpression::DotMatchesEverythingOption),
         family("<w:family\\b[^>]*w:val=\"(\\w+)\""), used("w:(?:ascii|hAnsi)=\"([^\"]+)\"");
+    QHash<QString, QString> alts;
     for (auto it = entry.globalMatch(QString::fromUtf8(fontTable.left(400000))); it.hasNext();) {
         const auto m = it.next();
-        names.insert(m.captured(1), family.match(m.captured(2)).captured(1));
+        QString kind = family.match(m.captured(2)).captured(1);
+        // "modern" chỉ là phông đều nét khi bước chữ cố định; phông doanh nghiệp bề rộng thay đổi không phải
+        static const QRegularExpression variable("<w:pitch\\b[^>]*w:val=\"variable\""), alt("<w:altName\\b[^>]*w:val=\"([^\",;]+)");
+        if (kind == "modern" && variable.match(m.captured(2)).hasMatch()) kind = "swiss";
+        names.insert(m.captured(1), kind);
+        if (const auto a = alt.match(m.captured(2)); a.hasMatch()) alts.insert(m.captured(1), a.captured(1));
     }
     for (const QByteArray *part : {&styles, &document}) {
         const QString x = QString::fromUtf8(part->left(1500000));
@@ -82,16 +89,23 @@ void substituteFonts(const QByteArray &fontTable, const QByteArray &styles, cons
             if (std::any_of(old.cbegin(), old.cend(), [&](const QString &f) { return have.contains(f.toLower()) && !f.startsWith("dejavu", Qt::CaseInsensitive); })) continue;
             if (!old.isEmpty()) QFont::removeSubstitutions(it.key());
         }
-        const QString to = stand(it.key(), it.value(), have);
+        // phông thiếu có ghi tên thay thế (w:altName) thì Word dùng tên đó
+        const QString other = alts.value(it.key());
+        // chỉ theo tên thay thế khi có đúng phông đó hoặc bản cùng bề rộng (Calibri, Cambria)
+        const bool known = !other.isEmpty() && (have.contains(other.toLower()) || other.startsWith("Calibri", Qt::CaseInsensitive) || other.startsWith("Cambria", Qt::CaseInsensitive));
+        const QString face = known ? other : it.key();
+        // "Calibri Light" và các biến thể không có bản riêng: dùng Carlito, cùng bề rộng hơn hẳn phông chót
+        const QString twin = face.startsWith("Cambria", Qt::CaseInsensitive) ? "Caladea" : face.startsWith("Calibri", Qt::CaseInsensitive) ? "Carlito" : QString();
+        const QString to = have.contains(face.toLower()) ? face : have.contains(twin.toLower()) ? twin : stand(face, it.value(), have);
         if (to.isEmpty()) continue;
         QFont::insertSubstitution(it.key(), to);
-        if (const double word = windowsLine(it.key())) {
+        if (const double word = windowsLine(face)) {
             QFont f(to);
             f.setPixelSize(1000);
             f.setHintingPreference(QFont::PreferNoHinting);
             const QFontMetricsF m(f);
             const double mine = (m.ascent() + m.descent() + qMax(0.0, m.leading())) / 1000;
-            if (mine > 0.5 && std::fabs(word / mine - 1) > 0.03) factors.insert(it.key().toLower(), qBound(0.8, word / mine, 1.6));
+            if (mine > 0.5 && std::fabs(word / mine - 1) > 0.008) factors.insert(it.key().toLower(), qBound(0.8, word / mine, 1.6));
         }
     }
 }

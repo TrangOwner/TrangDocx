@@ -86,6 +86,27 @@ static QString numberText(int n, const QString &fmt) {
         return fmt == "upperRoman" ? s.toUpper() : s;
     }
     if (fmt == "decimalZero" && n >= 0 && n < 10) return "0" + QString::number(n);
+    if (fmt.startsWith("custom:0") && n >= 0) return QString::number(n).rightJustified(fmt.size() - 7, QLatin1Char('0'));
+    // số chữ Hán (Trung, Đài, Nhật) và can chi
+    if (fmt == "ideographTraditional" && n > 0 && n <= 10) return QString(QStringLiteral("甲乙丙丁戊己庚辛壬癸").at(n - 1));
+    if (fmt == "ideographZodiac" && n > 0 && n <= 12) return QString(QStringLiteral("子丑寅卯辰巳午未申酉戌亥").at(n - 1));
+    const bool legal = fmt == "chineseLegalSimplified";
+    if (n > 0 && n < 10000 && (legal || fmt == "chineseCounting" || fmt == "chineseCountingThousand" || fmt == "japaneseCounting" ||
+                               fmt == "taiwaneseCounting" || fmt == "taiwaneseCountingThousand")) {
+        const QString digit = legal ? QStringLiteral("零壹贰叁肆伍陆柒捌玖") : QStringLiteral("〇一二三四五六七八九");
+        const QString unit = legal ? QStringLiteral("拾佰仟") : QStringLiteral("十百千");
+        QString out;
+        bool gap = false;
+        for (int k = 3, scale = 1000; k >= 0; k--, scale /= 10) {
+            const int d = n / scale % 10;
+            if (!d) { gap = !out.isEmpty(); continue; }
+            if (gap && fmt != "japaneseCounting") out += legal ? QStringLiteral("零") : QStringLiteral("〇");
+            gap = false;
+            if (!(d == 1 && k == 1 && out.isEmpty() && !legal)) out += digit.at(d);  // mười một là 十一, không phải 一十一
+            if (k) out += unit.at(k - 1);
+        }
+        return out;
+    }
     return QString::number(n);
 }
 
@@ -97,17 +118,30 @@ QFont qfontFor(const CharFmt &c) {
     f.setUnderline(c.underline);
     f.setStrikeOut(c.strike);
     f.setHintingPreference(QFont::PreferNoHinting);
+    // phông "Black/Heavy" bị thay: phông thế không có nét rất đậm, dùng chữ đậm và nới ngang như bản gốc
+    if ((c.font.endsWith(QLatin1String(" Black"), Qt::CaseInsensitive) || c.font.endsWith(QLatin1String(" Heavy"), Qt::CaseInsensitive)) &&
+        !QFont::substitutes(c.font).isEmpty()) {
+        f.setBold(true);
+        if (c.font.compare(QLatin1String("Arial Black"), Qt::CaseInsensitive) == 0) f.setStretch(114);
+    }
     return f;
 }
 
 static QTextCharFormat qfmt(const CharFmt &c) {
     QTextCharFormat t;
     t.setFont(qfontFor(c));
-    QRgb col = c.color ? c.color : (c.link.isEmpty() ? qRgb(0, 0, 0) : qRgb(5, 99, 193));
+    const bool linked = !c.link.isEmpty() && !c.fileLink;  // liên kết người dùng vừa chèn
+    QRgb col = c.color ? c.color : (linked ? qRgb(5, 99, 193) : qRgb(0, 0, 0));
     t.setForeground(QColor(col));
-    if (!c.link.isEmpty()) t.setFontUnderline(true);
+    if (linked) t.setFontUnderline(true);
     if (c.outline) { t.setTextOutline(QPen(QColor(col), 0.45 * K)); t.setForeground(QColor(Qt::white)); }
     if (c.vert) t.setVerticalAlignment(c.vert > 0 ? QTextCharFormat::AlignSuperScript : QTextCharFormat::AlignSubScript);
+    // w:position: nâng (hoặc hạ) chữ tính bằng nửa point, giữ nguyên cỡ chữ
+    if (const qsizetype at = c.rExtra.indexOf(QLatin1String("<w:position ")); at >= 0 && !c.vert) {
+        const double half = c.rExtra.mid(at, 40).section('"', 1, 1).toDouble();
+        const double height = QFontMetricsF(t.font()).height();
+        if (half != 0 && height > 0) t.setBaselineOffset(qBound(-100.0, half / 2 * K / height * 100, 100.0));
+    }
     if (c.track) {
         t.setFontLetterSpacingType(QFont::AbsoluteSpacing);
         t.setFontLetterSpacing(c.track / 20.0 * K);
@@ -126,6 +160,14 @@ static QTextCharFormat qfmt(const CharFmt &c) {
     return t;
 }
 
+// phông chữ Hán đơn cách của Word (SimSun, FangSong...): khoảng trắng rộng đúng nửa ô chữ; trả phần phải nới thêm
+static double cjkSpaceExtra(const CharFmt &c) {
+    static const QRegularExpression halfWidth(QStringLiteral("^(SimSun|NSimSun|SimHei|FangSong|KaiTi|仿宋|宋体|新宋体|黑体|楷体|MS Mincho|MS Gothic|ＭＳ 明朝|ＭＳ ゴシック)(_GB2312)?$"));
+    if (!halfWidth.match(c.font).hasMatch()) return 0;
+    const QFont own = qfontFor(c);
+    return qMax(0.0, own.pixelSize() * 0.5 - QFontMetricsF(own).horizontalAdvance(QLatin1Char(' ')));
+}
+
 Editor::Editor(QWidget *parent) : QAbstractScrollArea(parent) {
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_InputMethodEnabled);
@@ -134,6 +176,24 @@ Editor::Editor(QWidget *parent) : QAbstractScrollArea(parent) {
     relayout();
 }
 
+namespace { double borderRoom(const ParaFmt &f, int sides); void joinBorders(QVector<Para> &paras);
+// Các đoạn liền nhau khai viền/nền giống hệt nhau chung một khung (như Word)
+bool sameParaBox(const Doc &doc, int a, int b) {
+    if (a < 0 || b >= doc.blocks.size()) return false;
+    const Block &x = doc.blocks[a], &y = doc.blocks[b];
+    if (x.kind != Block::Text || y.kind != Block::Text || !x.para.pf.sect.isEmpty()) return false;
+    const ParaFmt &m = x.para.pf, &n = y.para.pf;
+    return (m.border || m.shading) && m.border == n.border && m.borderColor == n.borderColor && m.shading == n.shading &&
+           m.bdr == n.bdr && m.indent == n.indent && m.indentRight == n.indentRight;
+}
+}  // đường kẻ đoạn ở đầu, chân trang
+static CharFmt noteFormat(const Doc &doc, int id, CharFmt cf) {
+    if (const auto it = doc.noteLook.constFind(id); it != doc.noteLook.cend()) {
+        if (!it->first.isEmpty()) cf.font = it->first;
+        if (it->second > 0) cf.size = it->second;
+    }
+    return cf;
+}
 void Editor::reset(const Doc &d) {
     doc = d;
     doc.normalize();
@@ -682,7 +742,7 @@ void Editor::setStyle(int s) {
                 CharFmt n;
                 if (fromFile) {
                     n = styled;
-                    n.link = f.link; n.comment = f.comment; n.raw = f.raw; n.sdt = f.sdt; n.rev = f.rev;
+                    n.link = f.link; n.fileLink = f.fileLink; n.comment = f.comment; n.raw = f.raw; n.sdt = f.sdt; n.rev = f.rev;
                     n.rAttrs = f.rAttrs; n.rExtra = f.rExtra; n.hAttrs = f.hAttrs; n.cellPara = f.cellPara;
                     if (f.bold != wasChar.bold) n.bold = f.bold;
                     if (f.italic != wasChar.italic) n.italic = f.italic;
@@ -722,7 +782,7 @@ void Editor::clearFormatting() {
                 CharFmt n = normal;  // như Word: giữ liên kết, bình luận, ô điều khiển, dấu sửa
                 n.raw = old.raw;
                 n.cellPara = old.cellPara;
-                n.link = old.link; n.hAttrs = old.hAttrs; n.comment = old.comment; n.sdt = old.sdt; n.rev = old.rev;
+                n.link = old.link; n.fileLink = old.fileLink; n.hAttrs = old.hAttrs; n.comment = old.comment; n.sdt = old.sdt; n.rev = old.rev;
                 if (!old.raw.isEmpty()) n.vert = old.vert;
                 p.fmt[i] = doc.intern(n);
             }
@@ -1630,6 +1690,24 @@ void drawLeaders(QPainter &g, const Para &p, const QTextLine &tl, const QPointF 
     }
 }
 }
+// màu nền của một ô: theo kiểu bảng rồi tới nền khai riêng của ô
+static QRgb cellFill(const Block &bl, int idx) {
+    const TableLook &k = bl.look;
+    const int r = idx / qMax(1, bl.cols), c = idx % qMax(1, bl.cols);
+    QRgb bg = 0;
+    if (k.known) {
+        bg = k.fill;
+        if (k.band && r >= (k.header ? 1 : 0) && (r - (k.header ? 1 : 0)) % 2 == 0) bg = k.band;
+        if (k.firstCol && c == 0) bg = k.firstCol;
+        if (k.firstRow && r == 0) bg = k.firstRow;
+        if (k.lastRow && r == bl.rows - 1) bg = k.lastRow;
+    }
+    const QString extra = bl.tcExtra.value(idx);
+    if (extra.contains("<w:shd"))
+        if (const QRgb own = shadeOfXml(extra)) bg = own;
+    return bg;
+}
+
 Laid *Editor::lay(Para &p, double width, const std::function<void(int, double, double &, double &)> &fit) {
     const bool cap = p.pf.dropCap > 1 && p.len() > 1 && !p.pf.list && (p.text[0].isLetterOrNumber() || p.text[0].isPunct()) && doc.formats[p.fmt.first()].raw.isEmpty();
     if (!fit && !cap && p.cache && p.cache->width == width) return p.cache.get();
@@ -1638,7 +1716,9 @@ Laid *Editor::lay(Para &p, double width, const std::function<void(int, double, d
     const bool pre = !preedit.isEmpty() && &p == &para(cur);
     CharFmt base = doc.formats[p.fmt.isEmpty() ? p.endFmt : p.fmt.first()];
     QTextLayout &t = l->layout;
-    if (p.text.contains(PARA_SEP)) t.setText(QString(p.text).replace(PARA_SEP, QChar::LineSeparator));
+    // ký tự giữ chỗ (U+2060) nhiều phông không có, Qt sẽ mượn phông khác cao hơn làm dãn dòng: đổi sang U+200D
+    if (p.text.contains(PARA_SEP) || p.text.contains(TOKEN))
+        t.setText(QString(p.text).replace(PARA_SEP, QChar::LineSeparator).replace(TOKEN, QChar(0x200B)));
     else t.setText(p.text);
     t.setFont(qfontFor(base));
     QTextOption opt;
@@ -1654,11 +1734,16 @@ Laid *Editor::lay(Para &p, double width, const std::function<void(int, double, d
     opt.setTabStopDistance(36 * K);
     // Qt đo điểm dừng từ đầu dòng; dòng đầu có thể lùi vào/thò ra so với lề trái của đoạn
     const double lead = p.pf.list ? p.push : p.pf.firstLine * K;
-    if (const auto stops = tabStops(p.pf); !stops.isEmpty()) {
+    double over = 0;  // điểm dừng phải nằm quá thụt phải (mục lục): Word vẫn đưa số trang ra tới đó
+    if (p.pf.indentRight > 0 && p.text.contains('\t'))
+        for (const TabStop &s : tabStops(p.pf))
+            if (s.kind == "right" || s.kind == "end") over = qBound(over, s.pos * K - p.pf.indent * K - width, p.pf.indentRight * K);
+    // đoạn thụt treo không đặt tab riêng: Word cho tab đầu nhảy thẳng tới mốc thụt trái, không dừng ở các mốc mặc định phía trước
+    if (const auto stops = tabStops(p.pf); !stops.isEmpty() || (lead < 0 && !p.pf.list && !p.pf.toc && p.text.contains('\t'))) {
         QList<QTextOption::Tab> tabs;
         bool atIndent = false;
         for (const TabStop &s : stops) {
-            const double at = qMin(s.pos * K - p.pf.indent * K - lead, width - lead - 1);
+            const double at = qMin(s.pos * K - p.pf.indent * K - lead, width - lead - 1 + (s.kind == "right" || s.kind == "end" ? over : 0));
             if (at <= 0) continue;
             atIndent = atIndent || qAbs(at + lead) < 2 * K;
             const auto type = s.kind == "right" || s.kind == "end" ? QTextOption::RightTab : s.kind == "center" ? QTextOption::CenterTab
@@ -1668,6 +1753,17 @@ Laid *Editor::lay(Para &p, double width, const std::function<void(int, double, d
         if (lead < 0 && !p.pf.list && !atIndent) {   // thụt treo: lề trái của đoạn cũng là một điểm dừng
             auto it = std::find_if(tabs.begin(), tabs.end(), [&](const QTextOption::Tab &x) { return x.position > -lead; });
             tabs.insert(it, QTextOption::Tab(-lead, QTextOption::LeftTab));
+        }
+        // thụt treo có ngắt dòng tay rồi tab: dòng sau bắt đầu ở lề trái, Word lấy mốc mặc định kế tiếp chứ không
+        // dùng lại mốc của dòng đầu. Qt chỉ có một bộ mốc cho cả đoạn nên chỉ sửa khi dòng đầu đã đi quá mốc đó.
+        const int br = p.text.indexOf(QChar(QChar::LineSeparator)), first = p.text.indexOf('\t');
+        if (lead < 0 && !p.pf.list && first > 0 && br > first && p.text.indexOf('\t', br) > 0) {
+            const double used = QFontMetricsF(qfontFor(base)).horizontalAdvance(p.text.left(first));
+            const double next = (std::ceil((p.pf.indent + 0.5) / 36.0) * 36 - p.pf.indent) * K;
+            if (next < used) {
+                tabs.removeIf([&](const QTextOption::Tab &x) { return x.position <= used; });
+                tabs.prepend(QTextOption::Tab(next, QTextOption::LeftTab));
+            }
         }
         opt.setTabs(tabs);
     } else if (p.pf.toc) opt.setTabs({QTextOption::Tab(width - 1, QTextOption::RightTab)});
@@ -1713,7 +1809,10 @@ Laid *Editor::lay(Para &p, double width, const std::function<void(int, double, d
         }
         // màu chữ "tự động" đổi sang trắng trên nền tối, như Word
         if (!f.color && !f.outline && !(f.vanish && !showMarks))
-            if (const QRgb under = f.highlight ? f.highlight : p.pf.shading; under && qGray(under) < 80) shown.setForeground(QColor(Qt::white));
+            {
+                const QRgb under = f.highlight ? f.highlight : p.pf.shading;
+                if (under ? qGray(under) < 80 : p.onDark) shown.setForeground(QColor(Qt::white));
+            }
         if (!f.rev.isEmpty()) {
             const bool del = f.rev.startsWith('d');
             if (markup == 0) {
@@ -1730,7 +1829,23 @@ Laid *Editor::lay(Para &p, double width, const std::function<void(int, double, d
                 shown.setForeground(QColor(0, 0, 0, 0));
             }
         }
-        ranges.append({i, j - i, shown});
+        if (gridChar != 0 && grid > 0) {  // lưới ký tự của trang: mỗi chữ rộng/hẹp thêm một chút
+            const double base = shown.fontLetterSpacingType() == QFont::AbsoluteSpacing ? shown.fontLetterSpacing() : 0;
+            shown.setFontLetterSpacingType(QFont::AbsoluteSpacing);
+            shown.setFontLetterSpacing(base + gridChar);
+        }
+        if (const double extra = f.vanish ? 0 : cjkSpaceExtra(f); extra > 0 && QStringView(p.text).mid(i, j - i).contains(u' ')) {
+            QTextCharFormat wide = shown;  // tách riêng khoảng trắng để nới
+            wide.setFontLetterSpacingType(QFont::AbsoluteSpacing);
+            wide.setFontLetterSpacing((shown.fontLetterSpacingType() == QFont::AbsoluteSpacing ? shown.fontLetterSpacing() : 0) + extra);
+            for (int from = i, to; from < j; from = to) {
+                const bool space = p.text[from] == u' ';
+                for (to = from + 1; to < j && (p.text[to] == u' ') == space; to++) {}
+                ranges.append({from, to - from, space ? wide : shown});
+            }
+        } else {
+            ranges.append({i, j - i, shown});
+        }
         // phông logo / ký hiệu riêng không cài trên máy (mã F000-F0FF): để trống như OnlyOffice, không vẽ ô vuông
         if (!isSymbolFont(f.font) && std::any_of(p.text.cbegin() + i, p.text.cbegin() + j, [](QChar c) { return c.unicode() >= 0xF000 && c.unicode() <= 0xF0FF; }) &&
             !QFontDatabase::hasFamily(f.font)) {
@@ -1788,6 +1903,7 @@ Laid *Editor::lay(Para &p, double width, const std::function<void(int, double, d
         const CharFmt &f = doc.formats[p.fmt[i]];
         onlyMath = onlyMath && f.raw.startsWith("<m:oMath");  // đoạn chỉ có công thức: Word canh giữa
         if (pre || !isEmbed(f.raw)) continue;
+        setBoxTheme(doc.pkg ? doc.pkg->value(QStringLiteral("word/theme/theme1.xml")) : QByteArray());
         auto e = makeEmbed(f.raw, f, width - 2 * K, [this](const QString &id) { return doc.inlineImages.value(id); },
                            [this](QPainter &g, const QString &id, const QSizeF &size) {
                                const auto draw = doc.inlineVectors.value(id);
@@ -1825,6 +1941,11 @@ Laid *Editor::lay(Para &p, double width, const std::function<void(int, double, d
         for (int i = 0; i < p.len(); i++)
             if (p.text[i] == PARA_SEP && segmentPara(p, i + 1).align != p.pf.align) mixed = true;
     if (mixed) { opt.setAlignment(Qt::AlignLeft); t.setTextOption(opt); }
+    // gạch nối không ngắt: nhiều phông thay thế không có ký tự này, mượn phông khác làm dòng cao vọt; vẽ bằng gạch nối thường
+    if (p.text.contains(QChar(0x2011))) {
+        if (mapped.isNull()) mapped = t.text();
+        mapped.replace(QChar(0x2011), QLatin1Char('-'));
+    }
     if (!mapped.isNull()) t.setText(mapped);
     t.setFormats(ranges);
     double first = p.pf.list ? p.push : p.pf.firstLine * K;
@@ -1853,7 +1974,7 @@ Laid *Editor::lay(Para &p, double width, const std::function<void(int, double, d
         if (at > 0) {
             QList<QTextOption::Tab> tabs = opt.tabs();
             for (QTextOption::Tab &x : tabs)
-                if (x.type == QTextOption::RightTab) x.position = qMin(x.position + first, width - 1);
+                if (x.type == QTextOption::RightTab) x.position = qMin(x.position + first, width - 1 + over);
             opt = t.textOption();
             opt.setTabs(tabs);
             t.setTextOption(opt);
@@ -1875,6 +1996,31 @@ Laid *Editor::lay(Para &p, double width, const std::function<void(int, double, d
             w = qMax(20.0, width - x - g.right) + slack;
         }
         line.setLineWidth(w);
+        // "và/hoặc", "CM/GC": không tách sau dấu "/". Địa chỉ web thì Word vẫn ngắt sau "/" nên để nguyên.
+        auto keepSlash = [&] {
+            const int from = line.textStart(), end = from + line.textLength();
+            // dòng căn đều mà không có dấu cách nào (địa chỉ web, mã lệnh): Word để nguyên, không kéo giãn từng chữ
+            if (p.pf.align == 3 && end > from + 1 && end < p.len()) {
+                bool plain = true;
+                for (int c = from; c < end && plain; c++) plain = !p.text[c].isSpace() && p.text[c].unicode() < 0x0590;
+                if (plain) line.setNumColumns(end - from, qMin(w, line.naturalTextWidth()));
+            }
+            const bool glued = end > from && end < p.len() && p.text[end - 1] == QChar(0x2011);  // không được ngắt sau gạch nối không ngắt
+            if (end <= from || end >= p.len() || (p.text[end - 1] != '/' && !glued) || p.text[end].isSpace() || p.text[end].unicode() >= 0x2E80) return;
+            for (int c = end - 2; c > from; c--)
+                if (p.text[c] == ' ' || p.text[c] == '\t') {
+                    const QString word = p.text.mid(c + 1, end - c - 1);
+                    if (glued || (!word.contains(QLatin1String("://")) && !word.contains(QLatin1String("www.")))) line.setNumColumns(c + 1 - from, w);
+                    return;
+                }
+        };
+        if (over > 0)
+            if (const qsizetype tab = p.text.lastIndexOf('\t'); tab >= line.textStart() && tab <= line.textStart() + line.textLength()) {
+                line.setLineWidth(w + over);
+                if (line.textStart() + line.textLength() < p.len()) line.setLineWidth(w);  // phần sau tab vẫn không vừa: như cũ
+                else w += over;
+            }
+        keepSlash();
         double up = 0, down = 0;  // khối cao hơn dòng chữ thì dòng giãn ra
         auto grow = [&] {
             up = down = 0;
@@ -1884,10 +2030,12 @@ Laid *Editor::lay(Para &p, double width, const std::function<void(int, double, d
                     down = qMax(down, e.second->desc - line.descent());
                 }
         };
+        const ParaFmt &lf = several ? segmentPara(p, line.textStart()) : p.pf;  // giãn dòng theo từng đoạn trong ô
         if (fit) {
             grow();
-            fit(i, p.pf.lineRule == 1 && l->embeds.isEmpty() ? p.pf.lineH * K : line.height() * p.pf.spacing + up + down, x, w);
+            fit(i, lf.lineRule == 1 && l->embeds.isEmpty() ? lf.lineH * K : line.height() * lf.spacing + up + down, x, w);
             line.setLineWidth(w);
+            keepSlash();
         }
         grow();
         // chiều cao thật của dòng (không làm tròn lên như QTextLine::height) để số dòng mỗi trang khớp Word
@@ -1924,17 +2072,45 @@ Laid *Editor::lay(Para &p, double width, const std::function<void(int, double, d
             if (p.fmt[c] != last) { last = p.fmt[c]; factor = qMax(factor, lineFactor(doc.formats[last].font)); }
         if (factor == 0) factor = lineFactor(doc.formats[p.endFmt].font);
         if (factor != 1) { taller = natural * (factor - 1) * 0.75; natural *= factor; }
-        double h = natural * p.pf.spacing + up + down;
-        double shift = up + taller;
-        if (p.pf.lineRule == 1 && l->embeds.isEmpty()) {  // giãn dòng đúng số pt
-            h = p.pf.lineH * K;
+        const double raise = l->tops.isEmpty() && lf.lineRule != 1 ? p.lift : 0.0;  // ký hiệu đầu dòng cỡ to
+        // dãn dòng nhiều lần chỉ nhân phần chữ, phần nhãn đẩy cao thêm thì cộng nguyên
+        double h = natural * lf.spacing + raise + up + down;
+        double shift = up + taller + raise;
+        natural += raise;
+        if (grid > 0 && lf.lineRule != 1 && natural > 0 && up == 0 && down == 0) {  // dòng bắt vào lưới của phân đoạn (w:docGrid)
+            // phông chữ Hán thay thế (Noto, 1,45) cao hơn phông Word (SimSun, FangSong: 1,3): tính số ô theo Word
+            double need = natural;
+            bool cjk = false;
+            double word = 0;
+            for (int c = line.textStart(), end = line.textStart() + line.textLength(); c <= end && c < p.len() + 1; c++) {
+                const bool mark = c >= p.len();
+                if (mark && word > 0) break;
+                if (!mark && c == end) break;
+                const CharFmt &cf = doc.formats[mark ? p.endFmt : p.fmt[c]];
+                const ushort u = mark ? 0 : p.text.at(c).unicode();
+                if (u == ' ' || u == '\t' || u == TOKEN.unicode()) continue;
+                const bool wide = (u >= 0x2E80 && u <= 0x9FFF) || (u >= 0xF900 && u <= 0xFAFF) || (u >= 0xFF00 && u <= 0xFF60);
+                const bool named = !cf.font.isEmpty() && cf.font.at(0).unicode() >= 0x2E80;
+                cjk = cjk || wide || named || cf.font.contains(QLatin1String("sun"), Qt::CaseInsensitive);
+                const bool yahei = cf.font.contains(QStringLiteral("雅黑")) || cf.orig.contains(QStringLiteral("雅黑")) || cf.orig.contains(QLatin1String("YaHei"));
+                word = qMax(word, cf.size * K * (yahei ? 1.72 : 1.3));
+            }
+            if (cjk && word > 0) need = qMin(natural, word);
+            const double cells = qMax(1.0, std::ceil(need / grid - 0.04));
+            h = cells * grid * lf.spacing;
+            shift = taller + qMax(0.0, cells * grid - natural) / 2;
+        }
+        if (lf.lineRule == 1 && l->embeds.isEmpty()) {  // giãn dòng đúng số pt
+            h = lf.lineH * K;
             shift = (h - natural) * 0.8;
-        } else if (p.pf.lineRule == 2) h = qMax(h, p.pf.lineH * K);
+        } else if (lf.lineRule == 2) h = qMax(h, lf.lineH * K);
         if (several) {
             const int at = line.textStart();
             const ParaFmt &seg = segmentPara(p, at);
             if (at > 0 && at <= p.len() && p.text[at - 1] == PARA_SEP) {  // khoảng cách giữa hai đoạn trong ô
-                const double gap = (segmentPara(p, at - 1).after + seg.before) * K;
+                const ParaFmt &prev = segmentPara(p, at - 1);
+                const bool same = prev.pStyle == seg.pStyle;  // contextualSpacing: cùng kiểu thì bỏ khoảng cách
+                const double gap = qMax(same && prev.contextual ? 0.0 : prev.after, same && seg.contextual ? 0.0 : seg.before) * K;  // Word lấy số lớn hơn, không cộng dồn
                 y += gap;
                 if (!l->heights.isEmpty()) l->heights.last() += gap;
             }
@@ -1949,6 +2125,7 @@ Laid *Editor::lay(Para &p, double width, const std::function<void(int, double, d
     }
     t.endLayout();
     l->height = y;
+    l->grid = grid;
     p.cache = l;
     return l.get();
 }
@@ -1995,6 +2172,7 @@ void Editor::relayout() {
     double top = sg.top * K, bottom = (sg.h - sg.bottom) * K;
     // đầu trang, chân trang cao hơn lề thì đẩy thân bài (như Word)
     QHash<QString, double> hfHeights;
+    QHash<int, double> bottoms;  // đáy thân bài thật của từng trang (chân trang cao đẩy lên), để đặt cước chú
     auto fitHeaders = [&](int pageIndex) {
         if (viewMode || !keptHeaders()) return;
         const PageGeo &g = geos[pageIndex];
@@ -2013,10 +2191,15 @@ void Editor::relayout() {
             if (!hfHeights.contains(key)) {
                 double h = 0;
                 QVector<Para> paras = doc.hfParts.value(ref).paras;
+                joinBorders(paras);
+                // đầu, chân trang đo không theo lưới dòng: theo lưới thì chân trang dãn dòng trên văn bản chữ Hán cao quá, mất một dòng mỗi trang
+                const auto saved = std::make_pair(grid, gridChar);
+                grid = gridChar = 0;
                 for (Para &p : paras) {
                     p.cache.reset();
-                    h += lay(p, g.textW() * K)->height + (p.pf.before + p.pf.after) * K;
+                    h += lay(p, g.textW() * K)->height + (p.pf.before + p.pf.after) * K + borderRoom(p.pf, 3);
                 }
+                std::tie(grid, gridChar) = saved;
                 if (paras.isEmpty()) h = QFontMetricsF(qfontFor(doc.formats[0])).lineSpacing();  // phần chỉ có đoạn trống
                 hfHeights[key] = h;  // đoạn trống vẫn chiếm chỗ, như Word
             }
@@ -2025,6 +2208,7 @@ void Editor::relayout() {
             if (kind[0] == 'h') top = qMax(top, qMin(g.headerDist * K + h, g.h * 0.45 * K));
             else bottom = qMin(bottom, qMax((g.h - g.footerDist) * K - h, g.h * 0.55 * K));
         }
+        bottoms[pageIndex] = bottom;
     };
     double width = sg.textW() * K, gap = 36 * K;
     int ncol = viewMode ? 1 : ps.columns;
@@ -2046,13 +2230,16 @@ void Editor::relayout() {
         bottom = (sg.h - sg.bottom) * K;
         PageGeo next = sg;
         next.first = firstOfSection;
+        if (doc.mirrorMargins && !viewMode && page % 2 == 1) std::swap(next.left, next.right);
         geos << next;
         fitHeaders(geos.size() - 1);
     };
+    // lề bên trái của một trang (lề đối xứng: trang chẵn lấy lề phải)
+    auto marginLeft = [&](int at) { return doc.mirrorMargins && !viewMode && at % 2 == 1 ? sg.right : sg.left; };
     auto closeColumns = [&](double end) {  // đường kẻ giữa các cột của phần vừa dàn trên trang này
         if (!rule || ncol < 2 || end <= colTop) return;
         for (int i = 0; i + 1 < ncol; i++) {
-            const double x = sg.left * K + (colX[i] + colW[i] + colX[i + 1]) / 2;
+            const double x = marginLeft(page) * K + (colX[i] + colW[i] + colX[i + 1]) / 2;
             columnRules.append({page, QLineF(x, colTop, x, end)});
         }
     };
@@ -2062,15 +2249,16 @@ void Editor::relayout() {
     labelBack.clear();
     QVector<Excl> excl;
     anchorY.clear();
-    auto leftX = [&] { return sg.left * K + colX[col]; };
+    auto leftX = [&] { return marginLeft(page) * K + colX[col]; };
     noteBoxes.clear();
     QHash<int, double> reserved;  // chỗ dành cho cước chú ở chân mỗi trang
     const double noteGap = 10 * K;
     double balance = 0;  // chiều cao còn lại của phân đoạn đang cân cột
+    double topPad = 0;  // khoảng trước đoạn đã cộng ở đầu trang: chưa có gì đứng trên nên không ngắt vì nó
     auto need = [&](double h) {
         double limit = bottom - reserved.value(page);
         if (col < ncol - 1) limit = qMin(limit, colBottom);  // cột cuối được dài hơn khi cân cột
-        if (y + h > limit + 0.5 && y > colTop + 0.5) {
+        if (y + h > limit + 0.5 && y > colTop + topPad + 0.5) {
             secMax = qMax(secMax, y);
             if (++col >= ncol) {
                 closeColumns(secMax);
@@ -2109,9 +2297,52 @@ void Editor::relayout() {
         double total = 0;
         for (const auto &r : list) {
             double ny = 0;
-            auto t = noteLayout(r.second + " " + QString(doc.notes.value(r.first)), qfontFor(cf), sg.textW() * K, ny, int(r.second.size()));
+            auto t = noteLayout(r.second + " " + QString(doc.notes.value(r.first)), qfontFor(noteFormat(doc, r.first, cf)), sg.textW() * K, ny, int(r.second.size()));
+            ny += doc.noteSpace.value(r.first) * K;
             made.append({0, r.first, t, 0, ny});
             total += ny;
+        }
+        // Cước chú dài không vừa chỗ còn lại: như Word, giữ dòng chữ ở trang này, cước chú viết tiếp sang trang sau
+        if (move && ncol == 1 && !viewMode && marginTop < 0) {
+            const bool longOne = std::any_of(made.cbegin(), made.cend(), [](const NoteBox &n) { return n.text->lineCount() >= 4; });
+            const double gap = reserved.value(page) > 0 ? 0 : noteGap;
+            if (longOne && y + h + total + gap > bottom - reserved.value(page) + 0.5) {
+                // cần chỗ cho dòng chữ, các cước chú ngắn đứng trước và hai dòng đầu của cước chú dài
+                double least = 0;
+                for (const NoteBox &n : std::as_const(made)) {
+                    if (n.text->lineCount() < 4) { least += n.h; continue; }
+                    least += n.text->lineAt(0).height() + n.text->lineAt(1).height();
+                    break;
+                }
+                need(h + least + (reserved.value(page) > 0 ? 0 : noteGap));
+                double room = bottom - reserved.value(page) - y - h - (reserved.value(page) > 0 ? 0 : noteGap);
+                if (total > room + 0.5) {
+                    int on = page;
+                    for (const NoteBox &n : std::as_const(made)) {
+                        const QTextLayout &t = *n.text;
+                        const int count = t.lineCount();
+                        for (int from = 0; from < count;) {
+                            NoteBox part = n;
+                            part.page = on;
+                            part.from = from;
+                            double used = 0;
+                            while (from < count && used + t.lineAt(from).height() <= room + 0.5) used += t.lineAt(from++).height();
+                            if (from > part.from) {
+                                part.to = from;
+                                part.h = used;
+                                reserved[on] += used + (reserved.value(on) > 0 ? 0 : noteGap);
+                                room -= used;
+                                noteBoxes << part;
+                            }
+                            if (from < count) {
+                                on++;
+                                room = qMax((bottom - top) * 0.85 - reserved.value(on), t.lineAt(from).height());
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
         }
         if (move) need(h + total + (reserved.value(page) > 0 ? 0 : noteGap));
         reserved[page] += total + (reserved.value(page) > 0 ? 0 : noteGap);
@@ -2172,6 +2403,11 @@ void Editor::relayout() {
         colBottom = qMin(bottom, y + total / ncol + 14 * K);
     };
     startSection(0);
+    QString frameTag;  // khung đoạn (w:framePr) đang mở: các đoạn liền nhau cùng khung xếp chồng trong đó
+    double frameY = 0;
+    int framePage = -1, frameAfter = -2;  // khối đứng cuối khung
+    int floatPage = -1, floatCol = -1;  // bảng nổi vừa đặt: bảng, ảnh theo sau không được đè lên
+    double floatBottom = 0, floatLeft = 0, floatRight = 0;
     double lastAfter = 0;  // khoảng sau của đoạn liền trước: Word lấy số lớn hơn giữa "sau" và "trước"
     QVector<int> blockSec(doc.blocks.size(), 0);
     int chainFree = -1;  // đến khối này thì bỏ luật "đi liền đoạn sau" (chuỗi quá dài)
@@ -2185,16 +2421,19 @@ void Editor::relayout() {
             const int lv = pf.level;
             for (auto it = def.restart.begin(); it != def.restart.end(); ++it) {
                 const QString key = pf.numId + ":" + QString::number(it.key());
-                if (!restarted.contains(key)) { restarted << key; count[it.key()] = it.value() - 1; }
+                // mức đặt lại chỉ có hiệu lực khi chính cấp đó xuất hiện: mục con không xoá bộ đếm của cấp cha
+                if (it.key() == lv && !restarted.contains(key)) { restarted << key; count[it.key()] = it.value() - 1; }
             }
             const ListLevel l = def.levels.value(lv);
             count[lv] = count[lv] == INT_MIN ? l.start : count[lv] + 1;
+            // cấp trên chưa có đoạn nào nhưng số của nó đã hiện trong nhãn: Word coi như đã đếm, đoạn cấp đó sau này là số kế tiếp
+            for (int i = 0; i < lv; i++) if (count[i] == INT_MIN) count[i] = def.levels.value(i).start;
             for (int i = lv + 1; i < 9; i++) count[i] = INT_MIN;
             ind += l.left * K;
             QString s;
             if (l.fmt == "bullet") {
                 const uint ch = l.text.isEmpty() ? 0x2022 : l.text.at(0).unicode();
-                s = QString(QChar(ch == 0xF0B7 ? 0x2022 : ch == 0xF0A7 ? 0x25AA : ch == 0xF0D8 ? 0x27A2 : ch == 0xF0FC ? 0x2713 : ch == 0xF076 ? 0x2756
+                s = QString(QChar(ch == 0xF0B7 ? 0x2022 : ch == 0xF0A7 ? 0x25AA : ch == 0xF0D8 ? 0x27A2 : ch == 0xF071 ? 0x2751 : ch == 0xF06E ? 0x25A0 : ch == 0xF06F || ch == 0xF0A8 ? 0x25A1 : ch == 0xF0E0 ? 0x2192 : ch == 0xF0FE ? 0x2612 : ch == 0xF0FC ? 0x2713 : ch == 0xF076 ? 0x2756
                                   : ch == 'o' ? 0x25E6 : (ch >= 0xF000 && ch <= 0xF0FF) ? 0x2022 : ch));
             } else if (l.fmt != "none") {
                 s = l.text;
@@ -2204,7 +2443,7 @@ void Editor::relayout() {
                     const ListLevel x = def.levels.value(i);
                     const int n = count[i] == INT_MIN ? x.start : count[i];
                     // isLgl: đánh số kiểu văn bản pháp luật, mọi cấp đều viết bằng số thường
-                    s.replace(mark, numberText(n, l.legal && x.fmt != "decimalZero" ? QString("decimal") : x.fmt));
+                    s.replace(mark, numberText(n, l.legal && x.fmt != "decimalZero" && !x.fmt.startsWith("custom:0") ? QString("decimal") : x.fmt));
                 }
             }
             label = s;
@@ -2226,6 +2465,9 @@ void Editor::relayout() {
                 text = (std::floor((end + 1) / (36 * K)) + 1) * 36 * K;
                 for (const TabStop &ts : tabStops(pf))
                     if (ts.pos * K > end + 1) { text = qMin(text, ts.pos * K); break; }
+            } else if (pf.firstLine <= 0) {  // điểm dừng tab đứng trước lề treo thì Word dừng ở đó
+                for (const TabStop &ts : tabStops(pf))
+                    if (ts.pos * K > end + 1) { if (ts.pos * K < ind - 0.5) text = ts.pos * K; break; }
             }
             push = text - ind;
             back = ind - at;
@@ -2262,9 +2504,22 @@ void Editor::relayout() {
         if (bl.kind != Block::Text && !bl.floating()) std::fill(std::begin(counters), std::end(counters), 0);
         if (bl.floating()) {
             const double w = bl.pic.w * K, h = bl.pic.h * K;
+            // hình neo theo đoạn: đoạn chứa nó phải sang trang thì hình đi theo, không nằm lại cuối trang trước
+            if (bl.pic.vrel == 0 && !viewMode && marginTop < 0 && (b == 0 || !doc.blocks[b - 1].floating())) {
+                int n = b + 1;
+                while (n < doc.blocks.size() && doc.blocks[n].floating()) n++;
+                if (n < doc.blocks.size() && doc.blocks[n].kind == Block::Text) {
+                    Para &next = doc.blocks[n].para;
+                    Laid *nl = lay(next, qMax(40.0, width - (next.pf.indent + next.pf.indentRight) * K));
+                    const int count = nl->tops.size();
+                    const int first = next.pf.keepLines || (next.pf.widow && count <= 3) ? count : qMin(count, next.pf.widow ? 2 : 1);
+                    if (first > 0) need(qMax(0.0, next.pf.before * K - (doc.sumSpacing ? 0.0 : lastAfter)) + nl->tops[first - 1] + nl->heights[first - 1] - nl->spill.value(first - 1));
+                }
+            }
             placeFloating(bl.pic, page, leftX(), width, y);
             const double x = qBound(0.0, leftX() + bl.pic.x * K, qMax(0.0, geo(page).w * K - w));
-            const double fy = qBound(0.0, y + bl.pic.y * K, qMax(0.0, geo(page).h * K - h));
+            // đầu, chân trang: hộp chữ cao mà chữ ít được thò ra ngoài mép giấy như Word, không đẩy ngược lên
+            const double fy = marginTop >= 0 ? qMax(0.0, y + bl.pic.y * K) : qBound(0.0, y + bl.pic.y * K, qMax(0.0, geo(page).h * K - h));
             anchorY[b] = y;
             boxes.append({page, b, -1, QRectF(x, fy, w, h)});
             if (bl.pic.wrap == 1 || bl.pic.wrap == 2)
@@ -2278,6 +2533,8 @@ void Editor::relayout() {
                 int p = b - 1;
                 while (p >= 0 && doc.blocks[p].floating()) p--;
                 already = p < 0 || (y <= top + 0.5 && col == 0 && doc.blocks[p].kind == Block::Text && !doc.blocks[p].para.pf.sect.isEmpty());
+                // ngắt trang tay rồi tới tiêu đề "ngắt trang trước": Word chỉ sang một trang
+                already = already || (p >= 0 && y <= top + 0.5 && col == 0 && doc.blocks[p].kind == Block::Break && !doc.blocks[p].column);
             }
             // ngắt trang nằm chung đoạn với ngắt phân đoạn sang trang: chỉ sang một trang, không để trang trắng
             if (!bl.column && (bl.join & 2) && b + 1 < doc.blocks.size() && doc.blocks[b + 1].kind == Block::Text) {
@@ -2292,6 +2549,7 @@ void Editor::relayout() {
             double w = bl.pic.w * K, h = bl.pic.h * K;
             if (w > width) { h *= width / w; w = width; }
             if (h > bottom - top) { w *= (bottom - top) / h; h = bottom - top; }
+            if (floatPage == page && floatCol == col && y < floatBottom) y = floatBottom;
             need(h);
             double x = leftX() + (bl.pic.align == 1 ? (width - w) / 2 : bl.pic.align == 2 ? width - w : 0);
             boxes.append({page, b, -1, QRectF(x, y, w, h)});
@@ -2325,6 +2583,46 @@ void Editor::relayout() {
             }
             double tw = width, dx = 0;  // bề rộng và độ lùi của bảng như tệp ghi
             tableFrame(bl, width, geo(page).w * K, tw, dx);
+            const double beside = y;  // chỗ neo trước khi né bảng nổi đứng trước
+            const bool stacked = floatPage == page && floatCol == col && y < floatBottom;
+            if (stacked) y = floatBottom;
+            // Bảng nổi (w:tblpPr) hẹp hơn cột chữ: đặt tại chỗ ghi trong tệp, chữ theo sau chảy vòng quanh
+            bool floats = false, pinnedLow = false;
+            double flowY = y, under = 0;
+            double gapL = 0, gapR = 0;
+            const int floatOn = page, floatIn = col;
+            if (const qsizetype at = bl.tblPr.indexOf(QLatin1String("<w:tblpPr ")); at >= 0 && !viewMode) {
+                const QString tag = bl.tblPr.mid(at, bl.tblPr.indexOf('>', at) - at);
+                auto attr = [&](const char *name) {
+                    const qsizetype v = tag.indexOf(QLatin1String(name));
+                    if (v < 0) return QString();
+                    const qsizetype from = v + qstrlen(name);
+                    return tag.mid(from, tag.indexOf('"', from) - from);
+                };
+                const QString horz = attr("w:horzAnchor=\""), vert = attr("w:vertAnchor=\""), xs = attr("w:tblpXSpec=\"");
+                const bool narrow = tw < width - 90 * K;
+                // bảng rộng hết cột neo theo trang: chỉ đặt tuyệt đối khi chỗ neo nằm dưới dòng chữ hiện tại (khối chân bìa...)
+                const double pinned = (vert == "page" ? 0.0 : top) + attr("w:tblpY=\"").toDouble() / 20 * K;
+                const bool low = !narrow && (vert == "page" || vert == "margin") && attr("w:tblpYSpec=\"").isEmpty() && pinned > y + 36 * K;
+                if (low || (narrow && (vert == "text" || (vert.isEmpty() && attr("w:tblpYSpec=\"").isEmpty() && attr("w:tblpY=\"").toDouble() < 400)))) {
+                    floats = true;
+                    pinnedLow = low;
+                    const double from = horz == "page" ? -leftX() : 0, span = horz == "page" ? geo(page).w * K : width;
+                    double at_x = from + attr("w:tblpX=\"").toDouble() / 20 * K;
+                    if (xs == "right" || xs == "outside") at_x = from + span - tw;
+                    else if (xs == "center") at_x = from + (span - tw) / 2;
+                    else if (xs == "left" || xs == "inside") at_x = from;
+                    dx = qBound(-leftX(), at_x, qMax(-leftX(), geo(page).w * K - leftX() - tw));
+                    // hai bảng nổi cùng chỗ neo mà không đè nhau theo chiều ngang thì đứng cạnh nhau, như Word
+                    if (stacked && !low && (dx >= floatRight - 1 || dx + tw <= floatLeft + 1)) { under = floatBottom; y = flowY = beside; }
+                    floatLeft = dx;
+                    floatRight = dx + tw;
+                    gapL = attr("w:leftFromText=\"").toDouble() / 20 * K;
+                    gapR = attr("w:rightFromText=\"").toDouble() / 20 * K;
+                    y = low ? pinned : qMax(qMin(y, 18.0 * K), y + qBound(-500.0, attr("w:tblpY=\"").toDouble() / 20, 500.0) * K);
+                }
+            }
+            const double floatTop = y;
             auto cellW = [&](int i) {
                 double w = 0;
                 for (int k = i % cols; k < qMin(cols, i % cols + bl.hspan(i)); k++) w += bl.colFrac[k];
@@ -2358,13 +2656,27 @@ void Editor::relayout() {
                 if (bl.covered(i)) continue;
                 Para &p = bl.cells[i];
                 const CellPad pad = pads[i];
+                {
+                    const QRgb bg = cellFill(bl, i);
+                    const bool dark = bg && qGray(bg) < 80;
+                    if (p.onDark != dark) { p.onDark = dark; p.touch(); }
+                }
+                // contextualSpacing trong ô một đoạn: Word so với đoạn cùng cột ở hàng trên/dưới, cùng kiểu thì bỏ khoảng cách
+                p.trim = 0;
+                if (p.pf.contextual && p.segs.isEmpty()) {
+                    auto same = [&](int j) {
+                        return j >= 0 && j < bl.cells.size() && !bl.covered(j) && bl.cells[j].pf.pStyle == p.pf.pStyle && bl.cells[j].pf.style == p.pf.style;
+                    };
+                    p.trim = (same(i - cols) ? 1 : 0) | (same(i + cols) ? 2 : 0);
+                }
                 if (turned(i)) {  // chữ dọc: ô cao vừa đủ cho một dòng, tối đa 110pt
                     Laid *l = lay(p, 2000 * K);
-                    const double along = l->layout.lineCount() ? l->layout.lineAt(0).naturalTextWidth() : 0;
-                    cellH[i] = qMin(along + 4 * K, 110 * K) + pad.t + pad.b;
+                    double along = 0;  // đoạn dài nhất trong ô, không chỉ dòng đầu
+                    for (int n = 0; n < l->layout.lineCount(); n++) along = qMax(along, l->layout.lineAt(n).naturalTextWidth());
+                    cellH[i] = qMin(along + 4 * K + qMax(0.0, p.pf.indent * K), 110 * K) + pad.t + pad.b;
                 } else {
                     Laid *l = lay(p, qMax(20.0, cellW(i) - pad.l - pad.r - p.pf.indent * K));
-                    cellH[i] = l->height + (p.pf.before + p.pf.after) * K + pad.t + pad.b;
+                    cellH[i] = l->height + (p.before() + (p.segs.isEmpty() && !p.text.contains(PARA_SEP) ? p.after() : segmentPara(p, p.len()).after)) * K + pad.t + pad.b;
                 }
                 if (bl.vmerge(i) != 1) rowH[i / cols] = qMax(rowH[i / cols], cellH[i]);
             }
@@ -2412,16 +2724,17 @@ void Editor::relayout() {
                         const double free = qMax(0.0, h - cellH[idx]);  // căn dọc trong ô
                         const double down = aligns[idx] == 1 ? free / 2 : aligns[idx] == 2 ? free : 0;
                         if (const int rot = turned(idx)) {  // dàn theo chiều cao ô rồi xoay
-                            const double along = qMax(20.0, h - pad.t - pad.b);
+                            const double ind = p.pf.indent * K;  // thụt lề tính dọc theo dòng chữ xoay
+                            const double along = qMax(20.0, h - pad.t - pad.b - ind);
                             l = lay(p, along);
                             const double room = qMax(0.0, cw - pad.l - pad.r - l->height);
                             const double off = aligns[idx] == 1 ? room / 2 : aligns[idx] == 2 ? room : 0;
                             for (int i = 0; i < l->tops.size(); i++)
-                                lines.append({page, b, idx, i, rot < 0 ? pad.b : pad.t, (rot < 0 ? pad.l : pad.r) + off + l->tops[i], l->heights[i], along,
+                                lines.append({page, b, idx, i, (rot < 0 ? pad.b : pad.t) + ind, (rot < 0 ? pad.l : pad.r) + off + l->tops[i], l->heights[i], along,
                                               rot, rot < 0 ? x : x + cw, rot < 0 ? y + h : y});
                         } else
                         for (int i = 0; i < l->tops.size(); i++) {
-                            const double top = pad.t + down + p.pf.before * K + l->tops[i];
+                            const double top = pad.t + down + p.before() * K + l->tops[i];
                             if (i && top + l->heights[i] * 0.5 > h && exactRows.contains(k)) break;  // hàng cao cố định: phần dư không hiện
                             lines.append({page, b, idx, i, x + pad.l + p.pf.indent * K, y + top, l->heights[i], cw - pad.l - pad.r});
                         }
@@ -2432,7 +2745,7 @@ void Editor::relayout() {
             };
             // Hàng cao hơn chỗ còn lại được cắt sang trang sau như Word (trừ khi "không cho tách hàng")
             auto splitRow = [&](int r) {
-                struct Part { int idx; Laid *l; CellPad pad; double x, cw; int next; };
+                struct Part { int idx; Laid *l; CellPad pad; double x, cw; int next; double done = 0, cut = 0; };
                 QVector<Part> parts;
                 double x = leftX() + dx;
                 for (int c = 0; c < cols; c++) {
@@ -2452,16 +2765,33 @@ void Editor::relayout() {
                     bool done = true, moved = false;
                     double used = 0;
                     QVector<int> upto;
-                    for (const Part &q : std::as_const(parts)) {
-                        const ParaFmt &pf = bl.cells[q.idx].pf;
+                    for (Part &q : parts) {
+                        q.cut = 0;
+                        const Para &pf = bl.cells[q.idx];
                         const int n = q.l->tops.size();
-                        const double base = q.pad.t + (first ? pf.before * K : 0), off = q.next < n ? q.l->tops[q.next] : 0;
+                        const double base = q.pad.t + (first ? pf.before() * K : 0), off = q.next < n ? q.l->tops[q.next] + q.done : 0;
                         int k = q.next;
                         while (k < n && base + q.l->tops[k] - off + q.l->heights[k] - q.l->spill.value(k) + q.pad.b <= avail + 0.5) k++;
-                        if (k == q.next && k < n && y <= colTop + 0.5) k++;  // một dòng cao hơn cả trang
-                        if (k > q.next) {
+                        // dòng chứa bảng lồng cao hơn cả trang: cắt theo hàng của bảng lồng, như Word
+                        if (k < n && q.l->heights[k] > bottom - top)
+                            for (const auto &e : std::as_const(q.l->embeds)) {
+                                const QTextLine tl = q.l->layout.lineAt(k);
+                                if (e.first < tl.textStart() || e.first >= tl.textStart() + tl.textLength() || e.second->breaks.isEmpty()) continue;
+                                const double from = k == q.next ? q.done : 0, start = base + q.l->tops[k] - off + from;
+                                const double room = avail - start - q.pad.b;
+                                if (room < 40 * K) break;
+                                double cut = 0;
+                                for (double at : std::as_const(e.second->breaks))
+                                    if (at > from + 1 && at <= from + room) cut = qMax(cut, at);
+                                q.cut = cut > 0 ? cut : from + room;
+                                moved = true;
+                                used = qMax(used, start + q.cut - from + q.pad.b);
+                                break;
+                            }
+                        if (q.cut == 0 && k == q.next && k < n && y <= colTop + 0.5) k++;  // một dòng cao hơn cả trang
+                        if (k > q.next && q.cut == 0) {
                             moved = true;
-                            used = qMax(used, base + q.l->tops[k - 1] - off + q.l->heights[k - 1] + q.pad.b + pf.after * K);
+                            used = qMax(used, base + q.l->tops[k - 1] - off + q.l->heights[k - 1] + q.pad.b + pf.after() * K);
                         }
                         done = done && k >= n;
                         upto << k;
@@ -2469,12 +2799,20 @@ void Editor::relayout() {
                     const double segH = done ? qMax(used, first ? rowH[r] : 0.0) : avail;
                     for (int i = 0; i < parts.size(); i++) {
                         Part &q = parts[i];
-                        const ParaFmt &pf = bl.cells[q.idx].pf;
-                        const double base = q.pad.t + (first ? pf.before * K : 0), off = q.next < q.l->tops.size() ? q.l->tops[q.next] : 0;
+                        const Para &pf = bl.cells[q.idx];
+                        const double base = q.pad.t + (first ? pf.before() * K : 0), off = q.next < q.l->tops.size() ? q.l->tops[q.next] + q.done : 0;
                         boxes.append({page, b, q.idx, QRectF(q.x, y, q.cw, segH)});
-                        for (int k = q.next; k < upto[i]; k++)
-                            lines.append({page, b, q.idx, k, q.x + q.pad.l + pf.indent * K, y + base + q.l->tops[k] - off, q.l->heights[k],
+                        const int last = upto[i] + (q.cut > 0 ? 1 : 0);
+                        for (int k = q.next; k < last; k++) {
+                            lines.append({page, b, q.idx, k, q.x + q.pad.l + pf.pf.indent * K, y + base + q.l->tops[k] - off, q.l->heights[k],
                                           q.cw - q.pad.l - q.pad.r});
+                            const bool cutHere = q.cut > 0 && k == upto[i];
+                            if (cutHere || (k == q.next && q.done > 0)) {
+                                lines.last().cut0 = k == q.next ? q.done : 0;
+                                lines.last().cut1 = cutHere ? q.cut : q.l->heights[k];
+                            }
+                        }
+                        q.done = q.cut > 0 ? q.cut : (upto[i] > q.next ? 0 : q.done);
                         q.next = upto[i];
                     }
                     y += segH;
@@ -2506,8 +2844,8 @@ void Editor::relayout() {
                     Para &p = bl.cells[idx];
                     Laid *l = lay(p, qMax(20.0, cellW(idx) - pads[idx].l - pads[idx].r - p.pf.indent * K));
                     const int need2 = qMin(2, int(l->tops.size()));
-                    if (need2 && y + pads[idx].t + p.pf.before * K + l->tops[need2 - 1] + l->heights[need2 - 1] + pads[idx].b > limit) return false;
-                    overflows = overflows || y + pads[idx].t + p.pf.before * K + l->height + pads[idx].b > limit;
+                    if (need2 && y + pads[idx].t + p.before() * K + l->tops[need2 - 1] + l->heights[need2 - 1] + pads[idx].b > limit) return false;
+                    overflows = overflows || y + pads[idx].t + p.before() * K + l->height + pads[idx].b > limit;
                 }
                 return overflows;
             };
@@ -2549,31 +2887,120 @@ void Editor::relayout() {
                 }
                 r = end + 1;
             }
+            if (floats && page == floatOn && col == floatIn) {  // vừa trong một trang: chữ sau quay lại đầu bảng mà chảy vòng
+                excl.append({page, QRectF(leftX() + dx - gapL, floatTop, tw + gapL + gapR, y - floatTop), false});
+                if (!pinnedLow) {  // bảng ghim dưới thấp không đẩy bảng nổi đứng sau
+                    floatPage = page;
+                    floatCol = col;
+                    floatBottom = qMax(y, under);
+                }
+                secMax = qMax(secMax, y);
+                y = flowY;
+            }
         } else {
             Para &p = bl.para;
+            grid = gridChar = 0;
+            if (!viewMode && sec < sects.size() && !p.pf.pExtra.contains(QLatin1String("<w:snapToGrid w:val=\"0\""))) {
+                grid = sects[sec].gridPitch * K;
+                // lưới ký tự (charSpace) chưa áp dụng: chưa có PDF từ Word để đối chiếu, áp theo suy đoán làm lệch chỗ ngắt dòng
+                gridChar = 0;
+            }
+            if (p.cache && p.cache->grid != grid) p.touch();
             double ind = p.pf.indent * K;
             double push = 0, back = -1;
             QString label;
-            number(p.pf, p.endFmt, ind, push, label, back);
-            if (p.pf.list) {
+            // đoạn mở đầu bằng ngắt trang nhưng có dấu trang đứng trước: nửa vô hình phía trước không được đánh số, không chiếm dòng
+            const bool hollow = !showMarks && p.len() > 0 && p.pf.sect.isEmpty() && b + 2 < doc.blocks.size() && doc.blocks[b + 1].kind == Block::Break &&
+                                !doc.blocks[b + 1].column && (doc.blocks[b + 1].join & 3) == 3 && p.text.count(TOKEN) == p.len();
+            if (!hollow) number(p.pf, p.endFmt, ind, push, label, back);
+            if (p.pf.list && !hollow) {
                 labels[QString::number(b)] = label;
                 if (back >= 0) labelBack[b] = back;
             }
             if (std::abs(p.push - push) > 0.01) { p.push = push; p.touch(); }
+            double lift = 0;
+            if (p.pf.list && !label.isEmpty()) {
+                const CharFmt &body = doc.formats[p.fmt.isEmpty() ? p.endFmt : p.fmt.first()];
+                const CharFmt mark = labelFormat(doc, p.pf, p.endFmt);
+                double text = body.size;  // cỡ lớn nhất trong đoạn: chữ to sẵn thì nhãn không đẩy dòng cao thêm
+                for (int f : p.fmt) text = qMax(text, double(doc.formats[f].size));
+                if (mark.size > text) {
+                    const bool wing = mark.font.contains(QLatin1String("Wingdings")), symbol = mark.font == QLatin1String("Symbol");
+                    lift = qMax(0.0, mark.size * (wing ? 1.11 : symbol ? 1.22 : 1.15) - text * 1.15) * 0.75 * K;  // đo trên PDF của Word
+                }
+            }
+            if (std::abs(p.lift - lift) > 0.01) { p.lift = lift; p.touch(); }
             const double pw = qMax(40.0, width - ind - p.pf.indentRight * K);
+            // Đoạn đặt trong khung (w:framePr có bề rộng): nằm riêng tại chỗ ghi, chữ theo sau chảy vòng quanh
+            if (const qsizetype at = p.pf.pExtra.indexOf(QLatin1String("<w:framePr ")); at >= 0 && !viewMode) {
+                const QString tag = p.pf.pExtra.mid(at, p.pf.pExtra.indexOf('>', at) - at);
+                auto attr = [&](const char *name) {
+                    const qsizetype v = tag.indexOf(QLatin1String(name));
+                    if (v < 0) return QString();
+                    const qsizetype from = v + qstrlen(name);
+                    return tag.mid(from, tag.indexOf('"', from) - from);
+                };
+                const double fw = attr("w:w=\"").toDouble() / 20 * K;
+                const QString wrap = attr("w:wrap=\""), vert = attr("w:vAnchor=\"");
+                if (!tag.contains(QLatin1String("w:dropCap=")) && fw > 36 * K && fw < width - 72 * K && wrap != "none" &&
+                    vert != "page" && vert != "margin" && attr("w:yAlign=\"").isEmpty()) {
+                    const QString horz = attr("w:hAnchor=\""), xs = attr("w:xAlign=\"");
+                    const double from = horz == "page" ? -leftX() : 0, span = horz == "page" ? geo(page).w * K : width;
+                    double x = from + attr("w:x=\"").toDouble() / 20 * K;
+                    if (xs == "right" || xs == "outside") x = from + span - fw;
+                    else if (xs == "center") x = from + (span - fw) / 2;
+                    else if (xs == "left" || xs == "inside") x = from;
+                    x = qBound(-leftX(), x, qMax(-leftX(), geo(page).w * K - leftX() - fw));
+                    const bool same = frameTag == tag && framePage == page && frameAfter == b - 1;
+                    double fy = same ? frameY : y + qBound(0.0, attr("w:y=\"").toDouble() / 20, 500.0) * K;
+                    Laid *fl = lay(p, qMax(20.0, fw - ind - p.pf.indentRight * K));
+                    if (fy + fl->height <= bottom + 1) {
+                        const double start = fy;
+                        fy += p.pf.before * K;
+                        if (p.pf.shading || p.pf.border) boxes.append({page, b, -2, QRectF(leftX() + x + ind, fy, fw - ind, fl->height)});
+                        for (int i = 0; i < fl->tops.size(); i++)
+                            lines.append({page, b, -1, i, leftX() + x + ind, fy + fl->tops[i], fl->heights[i], fw - ind});
+                        fy += fl->height + p.pf.after * K;
+                        const double gx = attr("w:hSpace=\"").toDouble() / 20 * K, gy = attr("w:vSpace=\"").toDouble() / 20 * K;
+                        excl.append({page, QRectF(leftX() + x - gx, start - gy, fw + 2 * gx, fy - start + 2 * gy), wrap == "notBeside"});
+                        frameTag = tag; framePage = page; frameAfter = b; frameY = fy;
+                        secMax = qMax(secMax, fy);
+                        continue;
+                    }
+                }
+            }
             // contextualSpacing: hai đoạn cùng kiểu đứng liền nhau thì bỏ khoảng cách giữa chúng
             auto sameStyle = [&](int other) {
                 if (other < 0 || other >= doc.blocks.size() || doc.blocks[other].kind != Block::Text) return false;
                 const ParaFmt &o = doc.blocks[other].para.pf;
                 return o.style == p.pf.style && o.pStyle == p.pf.pStyle;
             };
+            // giãn đoạn "tự động" (chép từ web): giữa hai mục của cùng một danh sách thì Word không chừa khoảng nào
+            auto sameList = [&](int other) {
+                if (!p.pf.list || other < 0 || other >= doc.blocks.size() || doc.blocks[other].kind != Block::Text) return false;
+                const ParaFmt &o = doc.blocks[other].para.pf;
+                // mục kề bên cũng "tự động", hoặc tự ghi không chừa khoảng (w:after="0")
+                return o.list && o.numId == p.pf.numId && (o.orig.contains(QLatin1String("Autospacing")) || (other < b && o.orig.contains(QLatin1String("w:after=\"0\""))));
+            };
+            const bool glueUp = p.pf.before == 14 && p.pf.orig.contains(QLatin1String("beforeAutospacing")) && sameList(b - 1);
+            const bool glueDown = p.pf.after == 14 && p.pf.orig.contains(QLatin1String("afterAutospacing")) && sameList(b + 1);
             // đoạn ẩn hoàn toàn (kể cả dấu đoạn) thì không để lại khoảng trống nào
             bool gone = !showMarks && doc.formats[p.endFmt].vanish;
             for (int i = 0; i < p.len() && gone; i++) gone = doc.formats[p.fmt[i]].vanish;
-            // Word chỉ bỏ khoảng trước ở đầu trang khi chữ tự tràn sang; đầu văn bản hay sau ngắt trang thì vẫn giữ
-            const bool broken = b == 0 || doc.blocks[b - 1].kind == Block::Break ||
+            // đoạn chỉ có ngắt trang kèm dấu trang (không chữ): phần còn lại sau chỗ ngắt không chiếm dòng nào
+            const bool rest = !showMarks && b > 0 && p.len() > 0 && doc.blocks[b - 1].kind == Block::Break && (doc.blocks[b - 1].join & 3) == 2 &&
+                              p.pf.sect.isEmpty() && p.text.count(TOKEN) == p.len();
+            if (rest || hollow) gone = true;
+            const double restY = y;
+            // Word bỏ khoảng trước ở đầu trang khi chữ tự tràn sang và (từ Word 2013) sau ngắt trang tay; đầu văn bản hay đầu phân đoạn thì giữ
+            const bool broken = b == 0 || (doc.blocks[b - 1].kind == Block::Break && (b == 1 || doc.keepBreakSpace)) ||
                                 (doc.blocks[b - 1].kind == Block::Text && !doc.blocks[b - 1].para.pf.sect.isEmpty());
-            if (!gone && (y > colTop + 0.5 || broken) && !(p.pf.contextual && b > 0 && sameStyle(b - 1))) y += qMax(0.0, p.pf.before * K - lastAfter);
+            topPad = 0;
+            if (!gone && (y > colTop + 0.5 || broken) && !(p.pf.contextual && b > 0 && sameStyle(b - 1))) {
+                const bool atTop = y <= colTop + 0.5;
+                y += qMax(0.0, (glueUp ? 0.0 : p.pf.before) * K - (doc.sumSpacing ? 0.0 : lastAfter));
+                if (atTop) topPad = y - colTop;
+            }
             bool wrapping = false;
             for (const Excl &e : excl) if (e.page >= page) wrapping = true;
             if (uneven) wrapping = true;
@@ -2604,11 +3031,21 @@ void Editor::relayout() {
                 y += h;
             };
             Laid *l = lay(p, pw, fit);
+            // viền trên, dưới của đoạn (hay của cả nhóm đoạn cùng khung) chiếm chỗ: khoảng cách tới chữ cộng bề dày nét
+            const double roomTop = gone || sameParaBox(doc, b - 1, b) ? 0 : borderRoom(p.pf, 1);
+            const double roomBottom = gone || sameParaBox(doc, b, b + 1) ? 0 : borderRoom(p.pf, 2);
             double segTop = -1;
             int segPage = page, segCol = col;
             auto closeSeg = [&](double end) {
                 if (segTop >= 0 && (p.pf.shading || p.pf.border))
-                    boxes.append({segPage, b, -2, QRectF(sg.left * K + colX[qMin(segCol, ncol - 1)] + ind, segTop, uneven ? colW[qMin(segCol, ncol - 1)] - ind : pw, end - segTop)});
+                {
+                    double out = qMin(0.0, p.pf.firstLine * K);  // dòng đầu treo ra trái: khung ôm cả nó (kể cả số của danh sách)
+                    if (p.pf.list && p.pf.list == p.pf.numList && p.pf.firstLine >= 0) {
+                        const auto def = doc.lists.constFind(p.pf.numId);
+                        if (def != doc.lists.constEnd()) out = -qMax(0.0, double(def->levels.value(p.pf.level).hanging)) * K;
+                    }
+                    boxes.append({segPage, b, -2, QRectF(marginLeft(segPage) * K + colX[qMin(segCol, ncol - 1)] + ind + out, segTop, (uneven ? colW[qMin(segCol, ncol - 1)] - ind : pw) - out, end - segTop)});
+                }
             };
             double prevEnd = y;
             const int rows = l->tops.size();
@@ -2617,23 +3054,31 @@ void Editor::relayout() {
                 for (int i = from; i < from + n && i < x->heights.size(); i++) h += x->heights[i];
                 return h - x->spill.value(qMin(from + n, int(x->heights.size())) - 1);
             };
+            // (dấu trang, mốc ghi chú... chỉ là ký tự giữ chỗ vô hình nên đoạn vẫn coi là rỗng)
+                    const bool nothing = std::all_of(p.text.cbegin(), p.text.cend(), [](QChar c) { return c == TOKEN; }) &&
+                                         std::none_of(p.fmt.cbegin(), p.fmt.cend(), [&](int f) {
+                                             const QString &raw = doc.formats[f].raw;
+                                             return raw.contains("<w:drawing") || raw.contains("<w:pict") || raw.contains("oMath") || raw.contains("<w:object");
+                                         });
             // đi liền đoạn sau (keepNext, tiêu đề): cần chỗ cho đoạn này và phần đầu của đoạn kế tiếp
             // kiểu tiêu đề đọc từ tệp đã mang sẵn keepNext (kể cả khi tệp tắt đi); chỉ tiêu đề của riêng ứng dụng mới ép
             auto heading = [this](const ParaFmt &f) {
                 return f.keepNext || (f.style >= H1 && f.style <= H4 && !doc.styleDefs.contains(f.pStyle));
             };
-            if (!wrapping && ((heading(p.pf) && b > chainFree) || p.pf.keepLines)) {
-                double h = l->height;
+            if (!wrapping && !(nothing && !p.pf.sect.isEmpty()) && ((heading(p.pf) && b > chainFree) || p.pf.keepLines)) {  // đoạn rỗng mang ngắt phân đoạn không kéo gì theo
+                double h = l->height + roomTop + roomBottom;
                 double tail = l->spill.value(l->spill.size() - 1);
                 const ParaFmt *last = &p.pf;
                 const double room = bottom - top;
-                for (int k = b + 1; b > chainFree && k < doc.blocks.size() && h - tail <= room && heading(*last); k++) {
+                for (int k = b + 1; b > chainFree && k < doc.blocks.size() && h - tail <= room && heading(*last) && last->sect.isEmpty(); k++) {
                     Block &nb = doc.blocks[k];
+                    if (nb.kind == Block::Break) break;  // trước ngắt trang thì không có gì để đi liền
                     if (nb.kind != Block::Text) { h += 34 * K; break; }
                     Laid *next = lay(nb.para, pw);
                     const int count = next->tops.size();
                     const bool whole = heading(nb.para.pf) || nb.para.pf.keepLines || (nb.para.pf.widow && count <= 3);
-                    h += nb.para.pf.before * K + (whole ? next->height : sum(next, 0, nb.para.pf.widow ? 2 : 1));
+                    h += ((last->contextual && last->pStyle == nb.para.pf.pStyle ? 0 : last->after) + nb.para.pf.before) * K
+                         + (whole ? next->height : sum(next, 0, nb.para.pf.widow ? 2 : 1));
                     tail = whole ? next->spill.value(next->spill.size() - 1) : 0.0;
                     last = &nb.para.pf;
                     if (!whole) break;
@@ -2641,7 +3086,8 @@ void Editor::relayout() {
                 h -= tail;
                 if (h <= room) need(h);
                 else {
-                    // chuỗi "đi liền đoạn sau" dài hơn một trang: Word bỏ qua và ngắt trang bình thường cho cả chuỗi
+                    // chuỗi "đi liền đoạn sau" dài hơn một trang: Word đưa đầu chuỗi sang trang mới rồi ngắt bình thường
+                    if (b > chainFree && heading(p.pf) && y - colTop > room / 2) need(room);  // đầu chuỗi ở nửa trên trang thì thôi, kẻo đẻ trang trắng
                     for (chainFree = b; chainFree + 1 < doc.blocks.size() && doc.blocks[chainFree + 1].kind == Block::Text &&
                                         heading(doc.blocks[chainFree + 1].para.pf); chainFree++) {}
                     if (p.pf.keepLines && l->height < room) need(l->height - l->spill.value(l->spill.size() - 1));
@@ -2651,8 +3097,14 @@ void Editor::relayout() {
             for (int i = 0; i < l->tops.size(); i++) {
                 // không để một dòng trơ ở cuối trang hay đầu trang (widow/orphan)
                 if (!wrapping && p.pf.widow && rows > 1) {
-                    if (i == 0) need(sum(l, 0, rows <= 3 ? rows : 2));
+                    if (i == 0) need(sum(l, 0, rows <= 3 ? rows : 2) + roomTop);
                     else if (i == rows - 2 && rows >= 4) need(sum(l, i, 2));
+                }
+                if (i == 0 && roomTop > 0 && !wrapping) {  // chỗ cho viền ở đầu trang tính như khoảng trước: không vì nó mà ngắt thêm trang
+                    need(sum(l, 0, 1) + roomTop);
+                    const bool atTop = y <= colTop + topPad + 0.5;
+                    y += roomTop;
+                    if (atTop) topPad = y - colTop;
                 }
                 Slot at;
                 const QTextLine tl = l->layout.lineAt(i);
@@ -2660,17 +3112,18 @@ void Editor::relayout() {
                 if (wrapping) { at = slots_.value(i, {page, col, y, pw}); place(0, notes, false); }
                 else {
                     // đoạn rỗng chỉ mang ngắt phân đoạn sang trang: Word cho nó lấn lề dưới, không đẻ thêm trang trắng
-                    const bool hanging = p.len() == 0 && !p.pf.sect.isEmpty() && sec + 1 < sects.size() && sects[sec + 1].type != "continuous";
+                    const bool hanging = nothing && !p.pf.sect.isEmpty() && sec + 1 < sects.size() && sects[sec + 1].type != "continuous";
                     place(hanging ? 0 : l->heights[i] - l->spill.value(i), notes, !hanging);
                     at = {page, col, y, pw};
                     y += l->heights[i];
                 }
                 if ((at.page != segPage || at.col != segCol) && segTop >= 0) { closeSeg(prevEnd); segTop = -1; }
                 if (segTop < 0) { segTop = at.y; segPage = at.page; segCol = at.col; }
-                lines.append({at.page, b, -1, i, sg.left * K + colX[qMin(at.col, ncol - 1)] + ind, at.y, l->heights[i], at.w});
+                lines.append({at.page, b, -1, i, marginLeft(at.page) * K + colX[qMin(at.col, ncol - 1)] + ind, at.y, l->heights[i], at.w});
                 prevEnd = at.y + l->heights[i];
             }
             closeSeg(y);
+            if (!wrapping) y += roomBottom;
             {  // tiêu đề trên trang, cho trường STYLEREF
                 QString style = p.pf.style >= H1 && p.pf.style <= H3 ? "heading" + QString::number(p.pf.style - H1 + 1)
                                 : p.pf.style == H4 ? QString("heading4") : p.pf.style == Title ? QString("title") : p.pf.pStyle.toLower();
@@ -2678,13 +3131,15 @@ void Editor::relayout() {
                     QString text;
                     for (int i = 0; i < p.len(); i++)
                         if (doc.formats[p.fmt[i]].raw.isEmpty() && !doc.formats[p.fmt[i]].rev.startsWith('d')) text += p.text[i];
-                    headings.append({lines.isEmpty() ? page : lines.last().page, style, text});
+                    headings.append({lines.isEmpty() ? page : lines.last().page, style, text, p.pf.pStyle.toLower(), p.pf.list ? label : QString()});
                 }
             }
+            if (rest) y = restY;
             if (!gone) {
-                lastAfter = p.pf.contextual && sameStyle(b + 1) ? 0 : p.pf.after * K;
+                lastAfter = glueDown || (p.pf.contextual && sameStyle(b + 1)) ? 0 : p.pf.after * K;
                 y += lastAfter;
             }
+            grid = gridChar = 0;
             if (!p.pf.sect.isEmpty()) {  // hết phân đoạn
                 y = qMax(y, secMax);
                 closeColumns(y);
@@ -2705,6 +3160,14 @@ void Editor::relayout() {
     }
     // Placed.y là đỉnh dòng; đổi sang gốc đoạn khi vẽ: y - tops[line]
     closeColumns(qMax(y, secMax));
+    {   // phần còn lại của cước chú dài cần thêm trang
+        int last = page;
+        for (const NoteBox &n : std::as_const(noteBoxes)) last = qMax(last, n.page);
+        if (page < last) {
+            while (page < last) turnPage(false);
+            y = secMax = bottom - reserved.value(page);
+        }
+    }
     {   // chú thích cuối văn bản: xếp nối sau đoạn cuối, sang trang khi hết chỗ
         QVector<QPair<int, QString>> ends;
         auto collect = [&](const Para &p) {
@@ -2729,7 +3192,8 @@ void Editor::relayout() {
         cf.color = 0;
         for (const auto &r : std::as_const(ends)) {
             double h = 0;
-            auto t = noteLayout(r.second + " " + QString(doc.notes.value(r.first)), qfontFor(cf), sg.textW() * K, h, int(r.second.size()));
+            auto t = noteLayout(r.second + " " + QString(doc.notes.value(r.first)), qfontFor(noteFormat(doc, r.first, cf)), sg.textW() * K, h, int(r.second.size()));
+            h += doc.noteSpace.value(r.first) * K;
             if (ey + h > bottom - reserved.value(page)) {
                 turnPage(false);
                 ey = top + noteGap;
@@ -2757,7 +3221,7 @@ void Editor::relayout() {
         QHash<int, double> at;
         for (NoteBox &n : noteBoxes) {
             if (n.id >= Doc::END_NOTE) continue;  // đã có vị trí
-            if (!at.contains(n.page)) at[n.page] = (geo(n.page).h - geo(n.page).bottom) * K - reserved.value(n.page) + noteGap;
+            if (!at.contains(n.page)) at[n.page] = bottoms.value(n.page, (geo(n.page).h - geo(n.page).bottom) * K) - reserved.value(n.page) + noteGap;
             n.y = at[n.page];
             at[n.page] += n.h;
         }
@@ -2767,6 +3231,8 @@ void Editor::relayout() {
         for (int i = 0; i < pages; i++) {
             const int si = geo(i).sec;
             const SectInfo &info = sects[qBound(0, si, int(sects.size()) - 1)];
+            // trang trắng chèn cho đúng chẵn/lẻ không ăn mất số bắt đầu lại của phân đoạn mới
+            if (blankPages.contains(i) && si != before && info.start >= 0) { pageLabels << QString(); pageNumbers << number; continue; }
             number = si != before && info.start >= 0 ? info.start : number + 1;
             before = si;
             const QString label = info.fmt.isEmpty() || info.fmt == "none" ? QString::number(number) : numberText(number, info.fmt);
@@ -2880,16 +3346,23 @@ QString Editor::hfRef(int page, const char *kind) const {
 QString Editor::hfMark(ushort mark, int page) const {
     const PageGeo pg = geo(page);
     if (mark == 0xE000) return pageLabel(page);
+    if (mark >= 0xE005 && mark <= 0xE009) {
+        const char *as[] = {"lowerRoman", "upperRoman", "lowerLetter", "upperLetter", "decimal"};
+        return numberText(page < pageNumbers.size() ? pageNumbers[page] : page + 1, as[mark - 0xE005]);
+    }
     if (mark == 0xE001) return QString::number(pages);
     if (mark == 0xE003) return QString::number(pg.sec + 1);
     if (mark == 0xE004) return QString::number(std::count_if(geos.begin(), geos.end(), [&](const PageGeo &x) { return x.sec == pg.sec; }));
     if (mark < 0xE100) return {};
     // STYLEREF: tiêu đề đầu tiên trên trang, không có thì lấy tiêu đề gần nhất phía trước
     QString want = doc.styleRefs.value(mark - 0xE100).toLower().remove(' '), n;
+    const bool numberOnly = want.endsWith(QChar(1));
+    if (numberOnly) want.chop(1);
     if (want.size() == 1 && want[0].isDigit()) want.prepend("heading");
     for (const HeadRef &h : headings) {
-        if (h.style != want || h.page > page) continue;
-        n = h.text;
+        if ((h.style != want && h.named != want) || h.page > page) continue;
+        n = numberOnly ? h.number : h.text;
+        if (numberOnly) while (n.endsWith('.')) n.chop(1);
         if (h.page == page) break;
     }
     return n;
@@ -2950,12 +3423,56 @@ static void tableFrame(const Block &b, double avail, double pageW, double &w, do
     else if (attr("<w:tblInd ", "w:type=\"") != "pct") dx = qBound(-72.0, attr("<w:tblInd ", "w:w=\"").toDouble() / 20, 500.0) * K;
 }
 
-double Editor::contentBottom() const {
+namespace {
+struct BorderSide {
+    QRgb color = 0;
+    double width = 0.75, space = 3;  // point
+    int kind = 0;
+};
+struct ParaBorder { BorderSide side[4]; };  // trên, dưới, trái, phải
+// Mỗi cạnh một kiểu nét, bề dày, khoảng cách và màu riêng (w:pBdr)
+ParaBorder paraBorder(const ParaFmt &f) {
+    ParaBorder out;
+    for (BorderSide &s : out.side) s.color = f.borderColor;
+    if (!f.bdr.contains(QLatin1String("<w:pBdr"))) return out;
+    static const QRegularExpression tag("<w:(top|bottom|left|start|right|end)\\b[^>]*>"), val("\\bw:val=\"(\\w+)\""),
+        sz("\\bw:sz=\"(\\d+)\""), space("\\bw:space=\"(\\d+)\""), color("\\bw:color=\"([0-9A-Fa-f]{6}|auto)\"");
+    for (auto it = tag.globalMatch(f.bdr); it.hasNext();) {
+        const auto m = it.next();
+        const QString n = m.captured(1), t = m.captured(0);
+        BorderSide &s = out.side[n == "top" ? 0 : n == "bottom" ? 1 : n == "left" || n == "start" ? 2 : 3];
+        s.kind = pageBorderKind(val.match(t).captured(1));
+        if (s.kind > 3) s.kind = 3;
+        if (const auto x = sz.match(t); x.hasMatch()) s.width = qBound(0.25, x.captured(1).toDouble() / 8, 12.0);
+        if (const auto x = space.match(t); x.hasMatch()) s.space = qBound(0.0, x.captured(1).toDouble(), 31.0);
+        if (const auto x = color.match(t); x.hasMatch()) s.color = x.captured(1) == "auto" ? 0 : 0xff000000u | x.captured(1).toUInt(nullptr, 16);
+    }
+    return out;
+}
+void joinBorders(QVector<Para> &paras) {  // các đoạn liền nhau cùng viền là một khung: chỉ kẻ trên đoạn đầu, dưới đoạn cuối
+    for (int i = 0; i + 1 < paras.size(); i++) {
+        const ParaFmt &a = paras[i].pf, &b = paras[i + 1].pf;
+        if (a.bdr.isEmpty() || a.bdr != b.bdr || a.indent != b.indent || a.indentRight != b.indentRight) continue;
+        paras[i].pf.border &= ~2;
+        paras[i + 1].pf.border &= ~1;
+    }
+}
+double borderRoom(const ParaFmt &f, int sides) {  // khoảng cách tới chữ cộng bề dày nét: trên (1), dưới (2)
+    if (!(f.border & sides)) return 0;
+    const ParaBorder pb = paraBorder(f);
+    double out = 0;
+    for (int i = 0; i < 2; i++)
+        if (f.border & sides & (1 << i)) out += (pb.side[i].space + pb.side[i].width) * K;
+    return out;
+}
+}
+
+double Editor::contentBottom(int blocks) const {
     double bottom = 0;
     for (const Placed &l : lines)
-        if (l.page == 0 && !l.rot) bottom = qMax(bottom, l.y + l.h);
+        if (l.page == 0 && !l.rot && l.b < blocks) bottom = qMax(bottom, l.y + l.h);
     for (const Deco &d : boxes) {
-        if (d.page != 0 || d.b < 0 || d.b >= doc.blocks.size()) continue;
+        if (d.page != 0 || d.b < 0 || d.b >= qMin(blocks, int(doc.blocks.size()))) continue;
         const Block &b = doc.blocks[d.b];
         if (b.kind == Block::Image && b.pic.wrap != 0 && b.pic.wrap != 2) continue;
         bottom = qMax(bottom, d.r.bottom());
@@ -3006,7 +3523,10 @@ Editor *Editor::hfView(const QString &ref, int page, const PageGeo &g, bool head
         view->marginTop = g.top;
         view->marginBottom = g.bottom;
         view->reset(d);
-        double h = qMax(0.0, view->contentBottom() - g.headerDist * K);
+        // không tính đoạn trống mà trình soạn tự thêm sau ảnh, bảng ở cuối
+        double h = qMax(0.0, view->contentBottom(d.blocks.size()) - g.headerDist * K);
+        // Word tính cả khoảng cách sau đoạn cuối vào chiều cao đầu/chân trang
+        if (!d.blocks.isEmpty() && d.blocks.last().kind != Block::Table && !d.blocks.last().floating()) h += qBound(0.0, double(d.blocks.last().para.pf.after), 72.0) * K;
         if (!header && h > 0) {  // chân trang: đáy nội dung cách mép dưới đúng khoảng footerDist
             d.page.top = qMax(0.0, g.h - g.footerDist - h / K);
             view->reset(d);
@@ -3024,7 +3544,7 @@ void Editor::paintRichHeaderFooter(QPainter &g, int page) {
         double h = 0;
         if (Editor *view = hfView(hfRef(page, header ? "header" : "footer"), page, pg, header, &h)) {
             g.save();
-            setFieldPage(page < pageNumbers.size() ? pageNumbers[page] : page + 1, pageCount());
+            setFieldPage(page < pageNumbers.size() ? pageNumbers[page] : page + 1, pageCount(), pageLabel(page));
             view->paintPage(g, 0, false);
             setFieldPage(0, 0);
             g.restore();
@@ -3074,21 +3594,36 @@ void Editor::paintPage(QPainter &g, int page, bool screen) {
         g.drawText(QPointF(-natural / 2, 140), ps.watermark);
         g.restore();
     }
-    if (ps.border) {
-        QPen pen(ps.borderColor ? QColor(ps.borderColor) : QColor(Qt::black), ps.borderWidth * K,
-                 ps.borderKind == 1 ? Qt::DashLine : ps.borderKind == 2 ? Qt::DotLine : Qt::SolidLine);
-        g.setPen(pen);
+    PageBorder edge;  // phân đoạn cuối lấy từ thiết lập chung (người dùng sửa được), phân đoạn trước lấy từ XML của nó
+    if (pg.sec >= 0 && pg.sec < sections.size() - 1) edge = sections[pg.sec].border;
+    else if (ps.border) edge = {true, ps.borderFromPage, ps.borderColor, ps.borderWidth, ps.borderSpace, ps.borderKind, pageBorder(doc.sectRaw).display};
+    const bool firstOfSect = page == 0 || geo(page - 1).sec != pg.sec;
+    if (edge.on && !(edge.display == 1 && !firstOfSect) && !(edge.display == 2 && firstOfSect)) {
+        const QColor ink = edge.color ? QColor(edge.color) : QColor(Qt::black);
+        const double s = edge.space;  // đo từ mép giấy, hoặc nới ra từ khung chữ
+        const QRectF pt = edge.fromPage ? QRectF(s, s, pg.w - 2 * s, pg.h - 2 * s)
+                                        : QRectF(pg.left - s, pg.top - s, pg.textW() + 2 * s, pg.h - pg.top - pg.bottom + 2 * s);
+        const QRectF r(pt.x() * K, pt.y() * K, pt.width() * K, pt.height() * K);
         g.setBrush(Qt::NoBrush);
-        const double s = ps.borderSpace;  // đo từ mép giấy, hoặc nới ra từ khung chữ
-        const QRectF r = ps.borderFromPage ? QRectF(s, s, pg.w - 2 * s, pg.h - 2 * s)
-                                           : QRectF(pg.left - s, pg.top - s, pg.textW() + 2 * s, pg.h - pg.top - pg.bottom + 2 * s);
-        g.drawRect(QRectF(r.x() * K, r.y() * K, r.width() * K, r.height() * K));
-        if (ps.borderKind == 3) g.drawRect(QRectF(r.x() * K, r.y() * K, r.width() * K, r.height() * K).adjusted(3 * K, 3 * K, -3 * K, -3 * K));
+        auto ring = [&](double inset, double width) {  // một vòng viền, mép ngoài cách khung inset (point)
+            QPen pen(ink, width * K, edge.kind == 1 ? Qt::DashLine : edge.kind == 2 ? Qt::DotLine : Qt::SolidLine);
+            pen.setJoinStyle(Qt::MiterJoin);
+            g.setPen(pen);
+            const double d = (inset + width / 2) * K;
+            g.drawRect(r.adjusted(d, d, -d, -d));
+        };
+        const double w = edge.width;
+        if (edge.kind == 3) { ring(0, w); ring(2 * w, w); }
+        else if (edge.kind == 4) { ring(0, w); ring(w + 0.75, 0.75); }
+        else if (edge.kind == 5) { ring(0, 0.75); ring(1.5, w); }
+        else ring(edge.fromPage ? 0 : -w, w);
     }
     g.setPen(QPen(Qt::black, 0.5 * K));
     for (const auto &rule : std::as_const(columnRules))
         if (rule.first == page) g.drawLine(rule.second);
-    int lineNo = 0;
+    int lineNo = ps.lineNumberStart;
+    if (ps.lineNumbers && ps.lineNumbersRun)  // đánh liên tục: cộng số dòng của các trang trước
+        for (const Placed &pl : lines) lineNo += pl.page < page && pl.c < 0;
 
     QVector<const Deco *> back, front;
     for (const Deco &bx : boxes)
@@ -3103,15 +3638,7 @@ void Editor::paintPage(QPainter &g, int page, bool screen) {
         const Block &bl = doc.blocks[bx.b];
         if (bl.floating()) continue;
         if (bx.c == -2) {
-            // Các đoạn liền nhau khai viền/nền giống hệt nhau chung một khung (như Word)
-            auto joined = [&](int a, int b) {
-                if (a < 0 || b >= doc.blocks.size()) return false;
-                const Block &x = doc.blocks[a], &y = doc.blocks[b];
-                if (x.kind != Block::Text || y.kind != Block::Text || !x.para.pf.sect.isEmpty()) return false;
-                const ParaFmt &m = x.para.pf, &n = y.para.pf;
-                return (m.border || m.shading) && m.border == n.border && m.borderColor == n.borderColor && m.shading == n.shading &&
-                       m.bdr == n.bdr && m.indent == n.indent && m.indentRight == n.indentRight;
-            };
+            auto joined = [&](int x, int y) { return sameParaBox(doc, x, y); };
             QRectF box = bx.r;
             bool fromPrev = false, toNext = false;
             if (bl.para.pf.border || bl.para.pf.shading)
@@ -3120,16 +3647,27 @@ void Editor::paintPage(QPainter &g, int page, bool screen) {
                     if (o.b == bx.b - 1 && joined(bx.b - 1, bx.b) && o.r.top() < bx.r.top()) { box.setTop(o.r.bottom()); fromPrev = true; }
                     if (o.b == bx.b + 1 && joined(bx.b, bx.b + 1) && o.r.top() > bx.r.top()) toNext = true;
                 }
+            const double up = fromPrev ? 0 : borderRoom(bl.para.pf, 1), down = toNext ? 0 : borderRoom(bl.para.pf, 2);
+            box.adjust(0, -up, 0, down);
             if (bl.para.pf.shading) g.fillRect(box, QColor(bl.para.pf.shading));
             if (const int sides = bl.para.pf.border) {
-                g.setPen(QPen(bl.para.pf.borderColor ? QColor(bl.para.pf.borderColor) : QColor(Qt::black), 0.75 * K));
-                const QRectF r = box.adjusted(0, fromPrev ? 1.5 * K : -1.5 * K, 0, 1.5 * K);
-                const QPointF outL(sides & 4 ? 3 * K : 0, 0), outR(sides & 8 ? 3 * K : 0, 0);   // nối góc với viền trái/phải
-                if ((sides & 1) && !fromPrev) g.drawLine(r.topLeft() - outL, r.topRight() + outR);
-                if ((sides & 2) && !toNext) g.drawLine(r.bottomLeft() - outL, r.bottomRight() + outR);
-                if (fromPrev && bl.para.pf.bdr.contains("w:between")) g.drawLine(r.topLeft() - outL, r.topRight() + outR);
-                if (sides & 4) g.drawLine(r.topLeft() - QPointF(3 * K, 0), r.bottomLeft() - QPointF(3 * K, 0));
-                if (sides & 8) g.drawLine(r.topRight() + QPointF(3 * K, 0), r.bottomRight() + QPointF(3 * K, 0));
+                const ParaBorder pb = paraBorder(bl.para.pf);
+                const QRectF r = box.adjusted(0, fromPrev || up > 0 ? (fromPrev ? 1.5 * K : 0) : -1.5 * K, 0, down > 0 ? 0 : 1.5 * K);
+                const double xl = r.left() - ((sides & 4) ? pb.side[2].space * K + pb.side[2].width * K / 2 : 0);
+                const double xr = r.right() + ((sides & 8) ? pb.side[3].space * K + pb.side[3].width * K / 2 : 0);
+                // một cạnh: from -> to, "ra ngoài" theo hướng out (viền đôi vẽ thêm một nét phía ngoài)
+                auto edge = [&](const BorderSide &sd, QPointF from, QPointF to, QPointF out) {
+                    QPen pen(sd.color ? QColor(sd.color) : QColor(Qt::black), sd.width * K,
+                             sd.kind == 1 ? Qt::DashLine : sd.kind == 2 ? Qt::DotLine : Qt::SolidLine, Qt::FlatCap);
+                    g.setPen(pen);
+                    g.drawLine(from, to);
+                    if (sd.kind == 3) g.drawLine(from + out * (2 * sd.width * K), to + out * (2 * sd.width * K));
+                };
+                if ((sides & 1) && !fromPrev) edge(pb.side[0], {xl, r.top()}, {xr, r.top()}, {0, -1});
+                if ((sides & 2) && !toNext) edge(pb.side[1], {xl, r.bottom()}, {xr, r.bottom()}, {0, 1});
+                if (fromPrev && bl.para.pf.bdr.contains("w:between")) edge(pb.side[0], {xl, r.top()}, {xr, r.top()}, {0, -1});
+                if (sides & 4) edge(pb.side[2], {xl, r.top()}, {xl, r.bottom()}, {-1, 0});
+                if (sides & 8) edge(pb.side[3], {xr, r.top()}, {xr, r.bottom()}, {1, 0});
             }
         } else if (bl.kind == Block::Image) {
             paintObject(g, bx, screen, screen && !sel && cur.b == bx.b);
@@ -3140,19 +3678,18 @@ void Editor::paintPage(QPainter &g, int page, bool screen) {
             const int r = bx.c / qMax(1, bl.cols), c = bx.c % qMax(1, bl.cols);
             const int lastRow = r + [&] { int n = 0; while (bl.vmerge(bx.c) == 1 && r + n + 1 < bl.rows && bl.vmerge(bx.c + (n + 1) * bl.cols) == 2) n++; return n; }();
             const int lastCol = c + qMax(1, bl.hspan(bx.c)) - 1;
-            QRgb bg = 0;
-            if (k.known) {
-                bg = k.fill;
-                if (k.band && r >= (k.header ? 1 : 0) && (r - (k.header ? 1 : 0)) % 2 == 0) bg = k.band;
-                if (k.firstCol && c == 0) bg = k.firstCol;
-                if (k.firstRow && r == 0) bg = k.firstRow;
-                if (k.lastRow && r == bl.rows - 1) bg = k.lastRow;
-            }
-            if (extra.contains("<w:shd"))  // màu nền ô
-                if (const QRgb own = shadeOfXml(extra)) bg = own;
+            const QRgb bg = cellFill(bl, bx.c);
             if (bg) g.fillRect(bx.r, QColor(bg));
             const int bits[4] = {r == 0 ? 1 : 16, lastRow == bl.rows - 1 ? 2 : 16, c == 0 ? 4 : 32, lastCol == bl.cols - 1 ? 8 : 32};
-            const bool sides[4] = {bool(k.lines & bits[0]), bool(k.lines & bits[1]), bool(k.lines & bits[2]), bool(k.lines & bits[3])};
+            bool sides[4] = {bool(k.lines & bits[0]), bool(k.lines & bits[1]), bool(k.lines & bits[2]), bool(k.lines & bits[3])};
+            if (const int from = extra.indexOf("<w:tcBorders>"); from >= 0) {  // ô ghi "nil"/"none": tắt đường kẻ của bảng ở cạnh đó
+                const QString own = extra.mid(from, extra.indexOf("</w:tcBorders>") - from);
+                static const QRegularExpression off("<w:(top|bottom|left|right|start|end)\\b[^>]*w:val=\"(?:nil|none)\"");
+                for (auto it = off.globalMatch(own); it.hasNext();) {
+                    const QString name = it.next().captured(1);
+                    sides[name == "top" ? 0 : name == "bottom" ? 1 : name == "left" || name == "start" ? 2 : 3] = false;
+                }
+            }
             auto stroke = [&g](const QLineF &e, bool twice) {
                 if (!twice) { g.drawLine(e); return; }
                 const double d = g.pen().widthF();
@@ -3224,12 +3761,23 @@ void Editor::paintPage(QPainter &g, int page, bool screen) {
             Turned(QPainter &g, const Placed &pl) : g(g), on(pl.rot) { if (on) { g.save(); g.setTransform(pl.turn(), true); } }
             ~Turned() { if (on) g.restore(); }
         } turned(g, pl);
-        if (ps.lineNumbers && pl.c < 0) {
-            CharFmt f;
-            f.size = 9;
+        struct Cut {  // phần của dòng rất cao thuộc trang này
+            QPainter &g;
+            bool on;
+            Cut(QPainter &g, const Placed &pl) : g(g), on(pl.cut1 > 0) {
+                if (on) { g.save(); g.setClipRect(QRectF(pl.x - 2000, pl.y + pl.cut0 - 1, 6000 + pl.w, pl.cut1 - pl.cut0 + 2), Qt::IntersectClip); }
+            }
+            ~Cut() { if (on) g.restore(); }
+        } cutting(g, pl);
+        if (ps.lineNumbers && pl.c < 0 && ++lineNo % ps.lineNumberBy == 0) {
+            CharFmt f = doc.formats[0];  // Word dùng phông mặc định của văn bản cho số dòng
+            f.bold = f.italic = f.underline = false;
+            f.vert = 0;
             g.setFont(qfontFor(f));
-            g.setPen(QColor(100, 100, 100));
-            g.drawText(QRectF(pl.x - 52 * K, pl.y, 30 * K, pl.h), Qt::AlignRight | Qt::AlignVCenter, QString::number(++lineNo));
+            g.setPen(Qt::black);
+            // số nằm thẳng cột ngoài lề, không lùi theo thụt đầu dòng của đoạn
+            const double edge = ps.columns > 1 || page >= geos.size() ? pl.x : geos[page].left * K;
+            g.drawText(QRectF(edge - 48 * K, pl.y, 30 * K, pl.h), Qt::AlignRight | Qt::AlignVCenter, QString::number(lineNo));
         }
         int ls = tl.textStart(), le = ls + tl.textLength();
         auto span = [&](int from, int to, const QColor &col) {
@@ -3252,6 +3800,18 @@ void Editor::paintPage(QPainter &g, int page, bool screen) {
                     g.drawText(QPointF(origin.x() + tl.cursorToX(from) + 1.1 * K, pl.y + tl.ascent() + 1.1 * K), p->text.mid(from, to - from));
                 }
             }
+        }
+        // viền chữ (w:bdr): các đoạn chữ liền nhau cùng viền chung một khung
+        static const QRegularExpression framed("<w:bdr\\b(?![^>]*w:val=\"(nil|none)\")[^>]*>"), ink("w:color=\"([0-9A-Fa-f]{6})\"");
+        for (int i = ls, j; i < le && i < p->len(); i = j) {
+            const QString first = framed.match(doc.formats[p->fmt[i]].rExtra).captured(0);
+            for (j = i + 1; j < le && j < p->len() && framed.match(doc.formats[p->fmt[j]].rExtra).captured(0) == first; j++) {}
+            if (first.isEmpty()) continue;
+            const double x1 = tl.cursorToX(i), x2 = tl.cursorToX(qMin(j, le));
+            const auto c = ink.match(first);
+            g.setPen(QPen(c.hasMatch() ? QColor("#" + c.captured(1)) : QColor(Qt::black), 0.5 * K));
+            g.setBrush(Qt::NoBrush);
+            g.drawRect(QRectF(origin.x() + qMin(x1, x2), pl.y, qAbs(x2 - x1), pl.h - l->spill.value(pl.line)));
         }
         if (markup < 2) {  // gạch đứng ở lề cho dòng có thay đổi
             bool changed = pl.line == l->tops.size() - 1 && !p->pf.markRev.isEmpty();
@@ -3317,7 +3877,10 @@ void Editor::paintPage(QPainter &g, int page, bool screen) {
             if (labels.value(QString::number(pl.b)) == QString(QChar(0x2022))) f.font = "DejaVu Sans";  // chấm tròn cỡ như Word
             g.setFont(qfontFor(f));
             g.setPen(f.color ? QColor(f.color) : QColor(Qt::black));
-            g.drawText(QPointF(pl.x - labelBack.value(pl.b, (p->pf.list == 3 ? 36 : 18) * K), pl.y + tl.ascent()), labels.value(QString::number(pl.b)));
+            // số nằm cùng đường chân chữ với dòng (giãn dòng đúng số pt làm chữ lệch khỏi đỉnh dòng)
+            // đoạn canh giữa hay canh phải: số đi liền với chữ chứ không đứng lại ở lề
+            const double moved = p->text.isRightToLeft() ? 0.0 : qMax(0.0, tl.naturalTextRect().x() - tl.x());
+            g.drawText(QPointF(pl.x + moved - labelBack.value(pl.b, (p->pf.list == 3 ? 36 : 18) * K), pl.y + tl.y() - l->tops.value(pl.line) + tl.ascent()), labels.value(QString::number(pl.b)));
         }
         if (pl.c >= 0 && !p->segs.isEmpty())
             for (const SegLead &seg : std::as_const(p->segs)) {
@@ -3327,7 +3890,7 @@ void Editor::paintPage(QPainter &g, int page, bool screen) {
                 if (seg.label == QString(QChar(0x2022))) f.font = "DejaVu Sans";
                 g.setFont(qfontFor(f));
                 g.setPen(f.color ? QColor(f.color) : QColor(Qt::black));
-                g.drawText(QPointF(origin.x() + tl.x() - seg.first - seg.back, pl.y + tl.ascent()), seg.label);
+                g.drawText(QPointF(origin.x() + tl.x() + (p->text.isRightToLeft() ? 0.0 : qMax(0.0, tl.naturalTextRect().x() - tl.x())) - seg.first - seg.back, pl.y + tl.ascent()), seg.label);
                 break;
             }
         if (screen && showMarks && pl.line == l->tops.size() - 1) {
@@ -3346,7 +3909,10 @@ void Editor::paintPage(QPainter &g, int page, bool screen) {
             ruled = true;
         }
         g.setPen(Qt::black);
-        n.text->draw(&g, QPointF(pg.left * K, n.y));
+        if (n.to < 0) n.text->draw(&g, QPointF(pg.left * K, n.y));
+        else
+            for (int i = n.from; i < n.to && i < n.text->lineCount(); i++)
+                n.text->lineAt(i).draw(&g, QPointF(pg.left * K, n.y - n.text->lineAt(n.from).y()));
     }
     if (!blankPages.contains(page)) paintHeaderFooter(g, page, screen);
 }
@@ -3369,6 +3935,7 @@ void Editor::paintHeaderFooter(QPainter &g, int page, bool screen) {
         // đầu/cuối trang của tệp mở vào, chưa sửa: vẽ đúng định dạng gốc
         auto styled = [&](const QVector<Para> &paras, bool header) {
             QVector<Para> copy = paras;
+            joinBorders(copy);
             double total = 0;
             for (Para &p : copy) {
                 for (int i = p.len() - 1; i >= 0; i--) {
@@ -3379,19 +3946,33 @@ void Editor::paintHeaderFooter(QPainter &g, int page, bool screen) {
                     p.remove(i, 1);
                     p.insert(i, n, f);
                 }
+                if (p.pf.align == 1 || p.pf.align == 2)  // dấu cách cuối dòng không tính khi căn giữa, căn phải
+                    while (p.len() > 0 && (p.text[p.len() - 1] == ' ' || p.text[p.len() - 1] == QChar::Nbsp) && doc.formats[p.fmt[p.len() - 1]].raw.isEmpty()) p.remove(p.len() - 1, 1);
                 p.cache.reset();
-                total += lay(p, pg.textW() * K)->height + (p.pf.before + p.pf.after) * K;
+                total += lay(p, pg.textW() * K)->height + (p.pf.before + p.pf.after) * K + borderRoom(p.pf, 3);
             }
             double y = header ? pg.headerDist * K : (pg.h - pg.footerDist) * K - total;
             for (Para &p : copy) {
-                y += p.pf.before * K;
+                y += p.pf.before * K + borderRoom(p.pf, 1);
                 Laid *l = p.cache.get();
                 l->layout.draw(&g, QPointF((pg.left + p.pf.indent) * K, y));
                 for (int i = 0; i < l->layout.lineCount(); i++) drawLeaders(g, p, l->layout.lineAt(i), QPointF((pg.left + p.pf.indent) * K, y), l->layout.font());
                 if (p.pf.hr) g.drawLine(QPointF(pg.left * K, y + l->height / 2), QPointF((pg.left + pg.textW()) * K, y + l->height / 2));
-                if (p.pf.border & 1) g.drawLine(QPointF(pg.left * K, y), QPointF((pg.left + pg.textW()) * K, y));
-                if (p.pf.border & 2) g.drawLine(QPointF(pg.left * K, y + l->height), QPointF((pg.left + pg.textW()) * K, y + l->height));
-                y += l->height + p.pf.after * K;
+                if (p.pf.border & 3) {  // đường kẻ trên, dưới đúng màu, độ đậm và kiểu nét
+                    const ParaBorder pb = paraBorder(p.pf);
+                    const QPen keep = g.pen();
+                    for (int i = 0; i < 2; i++) {
+                        if (!(p.pf.border & (1 << i))) continue;
+                        const BorderSide &sd = pb.side[i];
+                        const double at = i ? y + l->height + sd.space * K : y - sd.space * K, out = i ? 1 : -1;
+                        g.setPen(QPen(sd.color ? QColor(sd.color) : QColor(Qt::black), sd.width * K,
+                                      sd.kind == 1 ? Qt::DashLine : sd.kind == 2 ? Qt::DotLine : Qt::SolidLine, Qt::FlatCap));
+                        g.drawLine(QPointF(pg.left * K, at), QPointF((pg.left + pg.textW()) * K, at));
+                        if (sd.kind == 3) g.drawLine(QPointF(pg.left * K, at + out * 2 * sd.width * K), QPointF((pg.left + pg.textW()) * K, at + out * 2 * sd.width * K));
+                    }
+                    g.setPen(keep);
+                }
+                y += l->height + p.pf.after * K + borderRoom(p.pf, 2);
             }
         };
         if (kept) {  // tệp mở vào, chưa sửa đầu/cuối trang: đúng phần của từng trang
@@ -3410,11 +3991,20 @@ void Editor::paintHeaderFooter(QPainter &g, int page, bool screen) {
 
 void Editor::paintObject(QPainter &g, const Deco &d, bool screen, bool selected) {
     const Picture &p = doc.blocks[d.b].pic;
-    if (p.shape >= 0 && !p.orig.isEmpty() && p.text == p.origText && p.orig.contains("<w:txbxContent")) {
+    // hộp còn nguyên như trong tệp: bộ vẽ từ XML lo cả khung (viền dày, bóng đổ) lẫn chữ
+    const bool asRead = p.gfx && p.fill == p.gfx->fill && p.line == p.gfx->line && p.text == p.gfx->text;
+    if (!asRead && p.shape >= 0 && !p.orig.isEmpty() && p.text == p.origText && p.orig.contains("<w:txbxContent")) {
         Picture frame = p;
         frame.text.clear();
         drawPicture(g, frame, d.r);
+        g.save();
+        if (p.rot) {  // chữ trong hộp xoay theo hộp (hình mờ chéo kiểu DrawingML)
+            g.translate(d.r.center());
+            g.rotate(p.rot);
+            g.translate(-d.r.center());
+        }
         drawTextBox(g, p.orig, doc.formats[0], d.r, &doc.styleDefs);
+        g.restore();
     } else drawPicture(g, p, d.r);
     if (!screen || !selected) return;
     g.save();

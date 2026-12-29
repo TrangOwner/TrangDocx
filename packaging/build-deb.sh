@@ -1,7 +1,7 @@
 #!/bin/sh
 # Đóng gói .deb (nhắm Debian 13 amd64). Chạy từ thư mục gốc của dự án.
 set -e
-VER=0.9.0
+VER=0.9.2
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 P=$(mktemp -d)

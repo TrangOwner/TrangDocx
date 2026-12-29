@@ -97,7 +97,7 @@ MainWindow::MainWindow() {
         ed->formatChars([this](CharFmt &f) {  // chỉ chép kiểu chữ, không đụng liên kết, đối tượng, bình luận...
             const CharFmt keep = f;
             f = brushFmt;
-            f.link = keep.link; f.hAttrs = keep.hAttrs; f.raw = keep.raw; f.comment = keep.comment;
+            f.link = keep.link; f.fileLink = keep.fileLink; f.hAttrs = keep.hAttrs; f.raw = keep.raw; f.comment = keep.comment;
             f.sdt = keep.sdt; f.rev = keep.rev; f.cellPara = keep.cellPara;
         });
     });
@@ -673,7 +673,12 @@ void MainWindow::insertLink() {
         ed->insertText(text);
         ed->select(a, ed->cur);
     }
-    ed->formatChars([url](CharFmt &f) { if (f.raw.isEmpty()) { f.link = url; f.hAttrs.clear(); } });
+    ed->formatChars([url](CharFmt &f) { if (f.raw.isEmpty()) {
+        f.link = url; f.fileLink = false; f.hAttrs.clear();
+        // ghi màu và gạch chân vào chữ: mở bằng Word vẫn ra dáng liên kết
+        if (!url.isEmpty() && !f.color) { f.color = 0xff0563c1; f.underline = true; }
+        else if (url.isEmpty() && f.color == 0xff0563c1) { f.color = 0; f.underline = false; }
+    } });
 }
 void MainWindow::insertBookmark() {
     QStringList names;

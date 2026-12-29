@@ -1057,6 +1057,9 @@ void MainWindow::videoLink() {
     if (!ok || (scheme != "http" && scheme != "https") || QUrl(url).host().isEmpty()) return;
     CharFmt f = ed->currentFmt();
     f.link = url;
+    f.fileLink = false;
+    f.color = 0xff0563c1;
+    f.underline = true;
     insertRuns({{QString("▶ Video: ") + url, f}});
 }
 void MainWindow::textFromFile() {

@@ -57,6 +57,7 @@ struct CharFmt {
     int vert = 0;  // 1 chỉ số trên, -1 chỉ số dưới
     QRgb color = 0, highlight = 0;  // 0 = tự động / không có
     QString link;
+    bool fileLink = false;  // liên kết đọc từ tệp: như Word, chỉ có màu và gạch chân nếu kiểu chữ quy định
     bool outline = false, shadow = false;
     int caps = 0;     // 1 chữ hoa, 2 chữ hoa nhỏ (kể cả lấy từ kiểu), chỉ dùng để hiển thị
     bool vanish = false;  // chữ ẩn (w:vanish), chỉ dùng để hiển thị
@@ -77,7 +78,7 @@ struct CharFmt {
         return font == o.font && size == o.size && bold == o.bold && italic == o.italic &&
                underline == o.underline && strike == o.strike && vert == o.vert &&
                color == o.color && highlight == o.highlight && link == o.link && outline == o.outline && shadow == o.shadow && caps == o.caps && kern == o.kern && vanish == o.vanish && track == o.track && comment == o.comment && raw == o.raw && rExtra == o.rExtra && rAttrs == o.rAttrs && sdt == o.sdt && rev == o.rev &&
-               orig == o.orig && hAttrs == o.hAttrs && cellPara == o.cellPara;
+               orig == o.orig && hAttrs == o.hAttrs && cellPara == o.cellPara && fileLink == o.fileLink;
     }
 };
 
@@ -154,6 +155,11 @@ struct Para {
     int endFmt = 0;    // định dạng dùng khi đoạn rỗng
     ParaFmt pf;
     mutable std::shared_ptr<Laid> cache;
+    mutable double lift = 0;  // dàn trang: số/ký hiệu đầu dòng cỡ to hơn chữ làm dòng đầu cao thêm (đơn vị dàn trang)
+    mutable quint8 trim = 0;  // dàn trang: đoạn trong ô bỏ khoảng trước (1) / sau (2) vì contextualSpacing
+    bool onDark = false;  // đoạn nằm trong ô bảng nền tối: chữ màu tự động là trắng
+    double before() const { return trim & 1 ? 0 : pf.before; }
+    double after() const { return trim & 2 ? 0 : pf.after; }
     mutable double push = 0;  // dàn trang: chữ dòng đầu lùi thêm khi số/ký hiệu đầu dòng rộng hơn chỗ dành cho nó
     mutable QVector<SegLead> segs;  // chỉ dùng cho đoạn trong ô bảng
     void touch() { cache.reset(); }
@@ -222,7 +228,43 @@ struct Picture {
 };
 
 // Kiểu ngắt và cách đánh số trang ghi trong một w:sectPr
+// Viền trang của một phân đoạn. kind: 0 liền, 1 gạch, 2 chấm, 3 đôi, 4 dày ngoài mảnh trong, 5 mảnh ngoài dày trong
+struct PageBorder {
+    bool on = false, fromPage = false;
+    QRgb color = 0;
+    double width = 0.5, space = 24;
+    int kind = 0, display = 0;  // display: 0 mọi trang, 1 chỉ trang đầu, 2 trừ trang đầu
+};
+inline int pageBorderKind(const QString &v) {
+    return v.startsWith("dash") ? 1 : v.startsWith("dot") ? 2 : v == "double" ? 3 : v.startsWith("thinThickThin") ? 3 : v.startsWith("thinThick") ? 4 : v.startsWith("thickThin") ? 5 : 0;
+}
+inline PageBorder pageBorder(const QString &xml) {
+    PageBorder b;
+    const int at = xml.indexOf(QLatin1String("<w:pgBorders"));
+    const int end = at < 0 ? -1 : xml.indexOf(QLatin1String("</w:pgBorders>"), at);
+    if (end < 0) return b;
+    const QString all = xml.mid(at, end - at);
+    static const QRegularExpression side("<w:(?:top|left|bottom|right|start|end)\\b[^>]*>"), val("\\bw:val=\"(\\w+)\""),
+        sz("\\bw:sz=\"(\\d+)\""), space("\\bw:space=\"(\\d+)\""), color("\\bw:color=\"([0-9A-Fa-f]{6})\"");
+    for (auto it = side.globalMatch(all); it.hasNext();) {
+        const QString tag = it.next().captured(0), v = val.match(tag).captured(1);
+        if (v.isEmpty() || v == "nil" || v == "none") continue;
+        b.on = true;
+        b.kind = pageBorderKind(v);
+        if (const auto m = sz.match(tag); m.hasMatch()) b.width = qBound(0.25, m.captured(1).toDouble() / 8, 12.0);
+        if (const auto m = space.match(tag); m.hasMatch()) b.space = qBound(0.0, m.captured(1).toDouble(), 100.0);
+        if (const auto m = color.match(tag); m.hasMatch()) b.color = 0xff000000u | m.captured(1).toUInt(nullptr, 16);
+        break;
+    }
+    const QString head = all.left(all.indexOf('>'));
+    b.fromPage = head.contains(QLatin1String("w:offsetFrom=\"page\""));
+    b.display = head.contains(QLatin1String("w:display=\"firstPage\"")) ? 1 : head.contains(QLatin1String("w:display=\"notFirstPage\"")) ? 2 : 0;
+    return b;
+}
+
 struct SectInfo {
+    PageBorder border;
+    double gridPitch = 0, gridChar = 0;  // w:docGrid (point): bước lưới dòng; giãn mỗi chữ theo lưới ký tự
     QString type, fmt;
     int start = -1, cols = 1;
     double space = 36;
@@ -250,6 +292,15 @@ inline SectInfo sectInfo(const QString &xml) {
         s.headerDist = twips(mg, "header", -1); s.footerDist = twips(mg, "footer", -1);
     }
     s.titlePg = title.match(xml).hasMatch();
+    s.border = pageBorder(xml);
+    static const QRegularExpression grid("<w:docGrid\\b[^>]*>"), gridType("\\bw:type=\"(\\w+)\""),
+        pitch("\\bw:linePitch=\"(\\d+)\""), extra("\\bw:charSpace=\"(-?\\d+)\"");
+    const QString dg = grid.match(xml).captured(0);
+    const QString kind = gridType.match(dg).captured(1);
+    if (kind == "lines" || kind == "linesAndChars" || kind == "snapToChars") {
+        s.gridPitch = qBound(0.0, pitch.match(dg).captured(1).toDouble() / 20, 200.0);
+        if (kind != "lines") s.gridChar = qBound(-4.0, double(qint32(quint32(extra.match(dg).captured(1).toLongLong()))) / 4096, 20.0);
+    }
     for (auto it = ref.globalMatch(xml); it.hasNext();) {
         const auto m = it.next();
         static const QRegularExpression kind("w:type=\"(\\w+)\""), id("r:id=\"([^\"]*)\"");
@@ -355,6 +406,8 @@ struct PageSetup {
     double colW() const { return (textW() - 36.0 * (columns - 1)) / columns; }
     int columns = 1;
     bool lineNumbers = false, border = false;
+    bool lineNumbersRun = false;               // số dòng đánh liên tục qua các trang (w:restart="continuous")
+    int lineNumberStart = 0, lineNumberBy = 1;  // bắt đầu (w:start) và bước hiện số (w:countBy)
     QRgb borderColor = 0;                      // viền trang: màu, nét (pt), khoảng cách (pt)
     double borderWidth = 0.75, borderSpace = 24;
     bool borderFromPage = true;                // đo từ mép giấy (true) hay từ chữ
@@ -398,6 +451,9 @@ struct Doc {
     QHash<QString, HfPart> hfParts;  // theo mã quan hệ; rỗng với tài liệu mới
     QStringList styleRefs;           // kiểu mà trường STYLEREF trong đầu/cuối trang trỏ tới (U+E100 + thứ tự)
     bool evenOdd = false;
+    bool keepBreakSpace = false;  // chế độ tương thích cũ (dưới Word 2013): sau ngắt trang vẫn giữ khoảng trước
+    bool sumSpacing = false;  // tệp kiểu cũ (doNotUseHTMLParagraphAutoSpacing): cộng cả giãn sau lẫn giãn trước
+    bool mirrorMargins = false;  // lề đối xứng: trang chẵn đổi chỗ lề trái, phải
     double headerDist = 35.4, footerDist = 35.4;
     bool tracking = false;                      // đang theo dõi thay đổi
     QString protection;                         // "", readOnly, comments, trackedChanges
@@ -421,6 +477,8 @@ struct Doc {
     QString finalPgNum;           // w:pgNumType của phân đoạn cuối do người dùng đặt
     QString finalType;            // w:type của phân đoạn cuối ("continuous"/"nextPage") do người dùng đặt
     QMap<int, QString> notes;     // cước chú: mã -> chữ
+    QMap<int, QPair<QString, double>> noteLook;  // phông, cỡ chữ của từng cước chú theo kiểu của tệp (chỉ để hiển thị)
+    QMap<int, double> noteSpace;  // khoảng cách trước + sau (pt) của đoạn cước chú
     QMap<int, QString> noteRaw;   // XML gốc của cước chú chưa sửa
 
     void renumber();  // đánh lại số cước chú và số hình, bảng

@@ -419,9 +419,11 @@ Box table(const QDomElement &tbl, const CharFmt &base, double avail, int depth);
 thread_local bool noWrapText = false;  // wps:bodyPr wrap="none": dòng không bị ngắt theo khung
 thread_local bool inTable = false;
 thread_local int fieldPage = 0, fieldTotal = 0;
+thread_local QString fieldLabel;
 thread_local const ImageSource *boxImages = nullptr;  // ảnh chèn giữa dòng trong hộp chữ
 thread_local const VectorSource *boxVectors = nullptr;  // chỉ đặt trong lúc makeEmbed chạy
 thread_local const QHash<QString, StyleDef> *boxStyles = nullptr;  // kiểu đoạn cho chữ trong hộp
+thread_local QByteArray boxTheme;  // theme của tệp, cho màu hình trong dòng
 const QHash<QString, ListDef> *boxLists = nullptr;                  // danh sách của văn bản đang dàn trang
 thread_local QHash<QString, QVector<int>> boxCounts;               // bộ đếm số thứ tự trong một hộp
 
@@ -477,8 +479,9 @@ QVector<Box> inlinePictures(const QDomElement &p) {
     for (int i = 0; i < inlines.size() && i < 32; i++) {
         const QDomElement in = inlines.at(i).toElement(), ext = kid(in, "wp:extent");
         const auto blips = in.elementsByTagName("a:blip");
-        if (blips.isEmpty()) continue;
-        QImage img = (*boxImages)(blips.at(0).toElement().attribute("r:embed"));
+        const auto charts = in.elementsByTagName("c:chart");
+        if (blips.isEmpty() && charts.isEmpty()) continue;
+        QImage img = (*boxImages)(blips.isEmpty() ? charts.at(0).toElement().attribute("r:id") : blips.at(0).toElement().attribute("r:embed"));
         if (img.isNull()) continue;
         const auto crops = in.elementsByTagName("a:srcRect");
         if (!crops.isEmpty()) img = cropped(img, crops.at(0).toElement());
@@ -492,7 +495,7 @@ QVector<Box> inlinePictures(const QDomElement &p) {
     return out;
 }
 
-double paragraph(const QDomElement &p, const CharFmt &inherited, double width, double x, double y, QVector<Piece> &out) {
+double paragraph(const QDomElement &p, const CharFmt &inherited, double width, double x, double y, QVector<Piece> &out, double *gap = nullptr) {
     CharFmt base = inherited;
     int styleAlign = 0;
     bool styleContextual = false;
@@ -530,6 +533,8 @@ double paragraph(const QDomElement &p, const CharFmt &inherited, double width, d
         if (same(p.previousSiblingElement())) before = 0;
         if (same(p.nextSiblingElement())) after = 0;
     }
+    // Word lấy số lớn hơn giữa "sau" của đoạn trên và "trước" của đoạn này, không cộng
+    if (gap) { before = qMax(0.0, before - *gap); *gap = after; }
     double factor = 1.05 * qBound(0.7, styleLine, 4.0);
     if (spacing.attribute("w:lineRule", "auto") == "auto" && spacing.attribute("w:line").toDouble() > 0)
         factor = qBound(0.7, spacing.attribute("w:line").toDouble() / 240 * 1.05, 4.0);
@@ -537,9 +542,9 @@ double paragraph(const QDomElement &p, const CharFmt &inherited, double width, d
     const QString label = boxLabel(pPr, listLeft, listHanging);
     if (!ind.isNull() && (ind.hasAttribute("w:left") || ind.hasAttribute("w:start"))) listLeft = ind.attribute("w:left", ind.attribute("w:start")).toDouble() / 20;
     if (ind.hasAttribute("w:hanging")) listHanging = ind.attribute("w:hanging").toDouble() / 20;
-    const double left = label.isEmpty() ? qBound(0.0, ind.attribute("w:left", ind.attribute("w:start")).toDouble() / 20, 500.0) * K
+    const double left = label.isEmpty() ? qBound(-200.0, ind.attribute("w:left", ind.attribute("w:start")).toDouble() / 20, 500.0) * K
                                         : qBound(0.0, listLeft, 500.0) * K;
-    const double right = qBound(0.0, ind.attribute("w:right", ind.attribute("w:end")).toDouble() / 20, 500.0) * K;
+    const double right = qBound(-200.0, ind.attribute("w:right", ind.attribute("w:end")).toDouble() / 20, 500.0) * K;
     QString text;
     QList<QTextLayout::FormatRange> ranges;
     const QColor plain = base.color ? QColor(base.color) : QColor(Qt::black);
@@ -549,19 +554,29 @@ double paragraph(const QDomElement &p, const CharFmt &inherited, double width, d
     int fieldState = 0;    // 0 ngoài trường, 1 trong lệnh, 2 trong kết quả
     auto fieldValue = [](const QString &code) {
         const QString name = code.simplified().section(' ', 0, 0).toUpper();
-        return name == "PAGE" && fieldPage > 0 ? QString::number(fieldPage) : name == "NUMPAGES" && fieldTotal > 0 ? QString::number(fieldTotal) : QString();
+        return name == "PAGE" && fieldPage > 0 ? (fieldLabel.isEmpty() || code.contains(QLatin1String("\\*")) && !code.contains(QLatin1String("MERGEFORMAT")) ? QString::number(fieldPage) : fieldLabel) : name == "NUMPAGES" && fieldTotal > 0 ? QString::number(fieldTotal) : QString();
     };
     for (auto r = p.firstChildElement(); !r.isNull(); r = r.nextSiblingElement()) {
         QList<QDomElement> runs;
-        if (r.tagName() == "w:r") runs << r;
-        else if (r.tagName() == "w:hyperlink" || r.tagName() == "w:ins" || r.tagName() == "w:fldSimple")
-            for (auto c = kid(r, "w:r"); !c.isNull(); c = c.nextSiblingElement("w:r")) runs << c;
+        // chữ có thể nằm trong nhiều lớp bọc lồng nhau (liên kết, smartTag, ô điều khiển...)
+        std::function<void(const QDomElement &, int)> gather = [&](const QDomElement &e, int depth) {
+            const QString t = e.tagName();
+            if (t == "w:r") runs << e;
+            else if (depth < 8 && (t == "w:hyperlink" || t == "w:ins" || t == "w:fldSimple" || t == "w:smartTag" || t == "w:sdt" || t == "w:sdtContent" || t == "w:moveTo"))
+                for (auto c = e.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) gather(c, depth + 1);
+        };
+        gather(r, 0);
         for (const QDomElement &run : runs) {
             CharFmt f = base;
             const QDomElement pr = kid(run, "w:rPr");
+            if (boxStyles)  // kiểu ký tự (Strong, Emphasis...)
+                if (auto cs = boxStyles->constFind(val(kid(pr, "w:rStyle"))); cs != boxStyles->constEnd() && !val(kid(pr, "w:rStyle")).isEmpty()) {
+                    f.bold = f.bold || cs->chr.bold;
+                    f.italic = f.italic || cs->chr.italic;
+                }
             auto on = [&](const char *tag) { const QDomElement k = kid(pr, tag); return !k.isNull() && val(k, "1") != "0" && val(k, "1") != "false"; };
-            f.bold = base.bold || on("w:b");
-            f.italic = base.italic || on("w:i");
+            f.bold = f.bold || on("w:b");
+            f.italic = f.italic || on("w:i");
             f.underline = on("w:u");
             const double sz = val(kid(pr, "w:sz")).toDouble() / 2;
             if (sz > 0) f.size = qBound(1.0, sz, 200.0);
@@ -609,6 +624,11 @@ double paragraph(const QDomElement &p, const CharFmt &inherited, double width, d
             if (!firstSet) { first = f; firstSet = true; }
         }
     }
+    if (!firstSet) {  // đoạn trống: cao theo định dạng của dấu đoạn
+        const QDomElement mark = kid(pPr, "w:rPr");
+        if (const double sz = val(kid(mark, "w:sz")).toDouble() / 2; sz > 0) first.size = qBound(1.0, sz, 200.0);
+        if (const QString font = kid(mark, "w:rFonts").attribute("w:ascii"); !font.isEmpty()) first.font = font;
+    }
     QFont q(first.font);
     q.setPixelSize(qMax(1, qRound(first.size * K)));
     auto t = std::make_shared<QTextLayout>(text, q);
@@ -625,8 +645,11 @@ double paragraph(const QDomElement &p, const CharFmt &inherited, double width, d
     for (;;) {
         QTextLine line = t->createLine();
         if (!line.isValid()) break;
-        line.setLineWidth(qMax(10.0, width - left - right));
-        line.setPosition(QPointF(0, h));
+        // dòng đầu thụt vào / treo ra theo w:ind (đoạn có số thì phần treo dành cho số)
+        const double lead = t->lineCount() > 1 || !label.isEmpty() ? 0.0
+            : qBound(-200.0, (ind.attribute("w:firstLine").toDouble() - ind.attribute("w:hanging").toDouble()) / 20, 300.0) * K;
+        line.setLineWidth(qMax(10.0, width - left - right - lead));
+        line.setPosition(QPointF(lead, h));
         int rule = styleRule;
         double exact = styleExact;
         if (spacing.hasAttribute("w:line")) {
@@ -684,6 +707,13 @@ Box table(const QDomElement &tbl, const CharFmt &base, double avail, int depth) 
     bool lines = !kid(tblPr, "w:tblStyle").isNull();
     QColor lineColor = Qt::black;
     double lineW = 0.5 * K;
+    // bảng tự ghi mọi viền là "none" thì không kẻ, dù kiểu bảng có viền
+    int declared = 0;
+    for (const char *side : {"w:top", "w:left", "w:bottom", "w:right", "w:insideH", "w:insideV"}) {
+        const QDomElement e = kid(borders, side);
+        if (!e.isNull() && (val(e) == "nil" || val(e) == "none")) declared++;
+    }
+    if (declared == 6) lines = false;
     for (auto s = borders.firstChildElement(); !s.isNull(); s = s.nextSiblingElement()) {
         if (val(s) == "nil" || val(s) == "none") continue;
         lines = true;
@@ -712,10 +742,10 @@ Box table(const QDomElement &tbl, const CharFmt &base, double avail, int depth) 
             c.vAlign = val(kid(pr, "w:vAlign"));
             for (int k = 0; k < col; k++) c.x += grid[k];
             for (int k = col; k < col + c.span; k++) c.w += grid[k];
-            double y = 0;
+            double y = 0, gap = 0;
             const double inner = qMax(10.0, c.w - padX * 2);
             for (auto e = tc.firstChildElement(); !e.isNull() && c.vmerge != 2; e = e.nextSiblingElement()) {
-                if (e.tagName() == "w:p") y += paragraph(e, base, inner, padX, y, c.pieces);
+                if (e.tagName() == "w:p") y += paragraph(e, base, inner, padX, y, c.pieces, &gap);
                 else if (e.tagName() == "w:tbl") {
                     const Box t = table(e, base, inner, depth + 1);
                     c.pieces.append({nullptr, t, padX, y, true});
@@ -744,9 +774,20 @@ Box table(const QDomElement &tbl, const CharFmt &base, double avail, int depth) 
         c.y = top[c.row];
         if (c.vmerge != 1) c.h = c.vmerge == 2 ? 0 : rowH[c.row];
     }
+    // bảng đặt giữa hoặc sát phải (w:jc, hoặc bảng nổi có tblpXSpec)
+    QString place = kid(tblPr, "w:tblpPr").attribute("w:tblpXSpec");
+    if (place.isEmpty()) place = val(kid(tblPr, "w:jc"));
+    const double room = qMax(0.0, avail - total);
+    const double shift = place == "center" ? room / 2 : place == "right" || place == "end" ? room : 0;
+    for (Cell &c : cells) c.x += shift;
     Box b;
-    b.w = total;
+    b.w = total + shift;
     b.asc = height;
+    b.breaks = top;
+    for (const Cell &c : cells)
+        if (c.h > 200)
+            for (const Piece &p : c.pieces) b.breaks << c.y + p.y;
+    std::sort(b.breaks.begin(), b.breaks.end());
     b.draw = [=](QPainter &g, QPointF at) {
         const QPointF o = at - QPointF(0, height);
         for (const Cell &c : cells) {
@@ -772,9 +813,10 @@ Box table(const QDomElement &tbl, const CharFmt &base, double avail, int depth) 
 
 // Các đoạn và bảng xếp chồng trong một khung rộng width
 double flow(const QDomElement &parent, const CharFmt &base, double width, QVector<Piece> &out, int depth) {
-    double y = 0;
+    double y = 0, gap = 0;
     for (auto e = parent.firstChildElement(); !e.isNull(); e = e.nextSiblingElement()) {
-        if (e.tagName() == "w:p") y += paragraph(e, base, width, 0, y, out);
+        if (e.tagName() != "w:p") gap = 0;
+        if (e.tagName() == "w:p") y += paragraph(e, base, width, 0, y, out, &gap);
         else if (e.tagName() == "w:tbl") {
             const Box t = table(e, base, width, depth);
             out.append({nullptr, t, 0, y, true});
@@ -827,6 +869,9 @@ std::shared_ptr<Box> vmlPicture(const QDomElement &run, const ImageSource &image
     const auto datas = run.elementsByTagName("v:imagedata");
     if (datas.isEmpty() || !images) return nullptr;
     const QDomElement data = datas.at(0).toElement(), shape = data.parentNode().toElement();
+    // ảnh nằm trong nhóm hình / khung vẽ: kích thước tính theo đơn vị của nhóm, để hàm vẽ nhóm lo
+    for (QDomNode n = shape.parentNode(); !n.isNull() && n != run; n = n.parentNode())
+        if (n.toElement().tagName() == QLatin1String("v:group")) return nullptr;
     const QImage img = images(data.attribute("r:id", data.attribute("o:relid")));
     if (img.isNull()) return nullptr;
     auto length = [](const QString &style, const char *name, double fallback) {
@@ -873,6 +918,7 @@ std::shared_ptr<Box> vmlShape(const QDomElement &run, const CharFmt &base, const
     box->w = w;
     box->asc = h;
     GraphicSource src;
+    src.theme = boxTheme;
     src.image = images;
     src.base = base;
     if (boxStyles) src.styles = *boxStyles;
@@ -899,6 +945,7 @@ std::shared_ptr<Box> picture(const QDomElement &run, const CharFmt &base, const 
             if (canDrawGraphic(drawing)) {
                 auto keep = std::make_shared<QDomDocument>(run.ownerDocument());
                 GraphicSource src;
+                src.theme = boxTheme;
                 src.image = images;
                 src.base = base;
                 if (boxStyles) src.styles = *boxStyles;
@@ -980,7 +1027,9 @@ bool drawTextBox(QPainter &g, const QString &origRun, const CharFmt &base, const
     return !e.isNull() && textBoxImpl(g, e, plain, rect);
 }
 
-void setFieldPage(int page, int total) { fieldPage = page; fieldTotal = total; }
+void setFieldPage(int page, int total, const QString &label) { fieldPage = page; fieldTotal = total; fieldLabel = label; }
+
+void setBoxTheme(const QByteArray &theme) { boxTheme = theme; }
 
 const QHash<QString, ListDef> *setBoxLists(const QHash<QString, ListDef> *lists) {
     const auto old = boxLists;
@@ -1031,6 +1080,7 @@ std::shared_ptr<Embed> makeEmbed(const QString &raw, const CharFmt &base, double
         const double k = avail / b.w;
         const Box in = b;
         b.w = avail; b.asc = in.asc * k; b.desc = in.desc * k;
+        for (double &at : b.breaks) at *= k;
         b.draw = [in, k](QPainter &g, QPointF at) {
             g.save();
             g.translate(at);
@@ -1040,6 +1090,41 @@ std::shared_ptr<Embed> makeEmbed(const QString &raw, const CharFmt &base, double
         };
     }
     auto out = std::make_shared<Embed>(b);
+    // hình VML đặt tự do (position:absolute), không bao chữ: không chiếm chỗ trong dòng, trong ô
+    if (raw.startsWith("<w:r") && raw.contains("<w:pict") && !raw.contains("<wp:anchor") && raw.contains("position:absolute") && !raw.contains("<v:group") &&
+        (!raw.contains("<w10:wrap") || !raw.contains("<w10:wrap type=") || raw.contains("<w10:wrap type=\"none\""))) {
+        static const QRegularExpression tag("<v:(?:line|rect|roundrect|oval|shape)\\s[^>]*>");
+        const QString shape = tag.match(raw).captured(0);
+        auto attr = [&](const QString &name) { return shape.section(' ' + name + "=\"", 1, 1).section('"', 0, 0); };
+        const QString style = attr("style");
+        auto css = [&](const QString &name) {
+            for (const QString &part : style.split(';'))
+                if (part.section(':', 0, 0).trimmed() == name) return part.section(':', 1).trimmed();
+            return QString();
+        };
+        auto length = [](const QString &v, bool *ok) {
+            static const QRegularExpression num("^(-?[0-9]*\\.?[0-9]+)(pt|in|cm|mm|px)?$");
+            const auto m = num.match(v.trimmed());
+            *ok = m.hasMatch();
+            const QString u = m.captured(2);
+            return m.captured(1).toDouble() * (u == "in" ? 72 : u == "cm" ? 28.35 : u == "mm" ? 2.835 : u == "px" ? 0.75 : 1);
+        };
+        const bool isLine = shape.startsWith("<v:line");
+        bool okx = false, oky = false;
+        const double x = length(isLine ? attr("from").section(',', 0, 0) : css("margin-left"), &okx);
+        const double y = length(isLine ? attr("from").section(',', 1, 1) : css("margin-top"), &oky);
+        const QString align = css("mso-position-horizontal"), valign = css("mso-position-vertical");
+        if (style.contains("position:absolute") && okx && oky && (align.isEmpty() || align == "absolute") && (valign.isEmpty() || valign == "absolute")) {
+            auto rel = [](const QString &r) { return r == "page" ? 3 : r == "margin" ? 2 : 1; };
+            out->hRel = rel(css("mso-position-horizontal-relative"));
+            out->vRel = rel(css("mso-position-vertical-relative"));
+            out->fx = qBound(-3000.0, x, 3000.0) * K;
+            out->fy = qBound(-3000.0, y, 3000.0) * K;
+            out->fh = out->asc + out->desc;
+            out->w = out->asc = out->desc = 0;
+            out->behind = css("z-index").startsWith('-');
+        }
+    }
     if (raw.startsWith("<w:r") && raw.contains("<wp:anchor")) {
         const auto anchors = doc.elementsByTagName("wp:anchor");
         const QDomElement a = anchors.isEmpty() ? QDomElement() : anchors.at(0).toElement();

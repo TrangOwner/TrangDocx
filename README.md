@@ -1,4 +1,4 @@
-# TrangDocx 0.9.0
+# TrangDocx 0.9.2
 
 Trình soạn thảo `.docx` gọn nhẹ cho Linux, giao diện ribbon quen thuộc, tiếng Anh và tiếng Việt.
 Viết bằng C++17 và Qt 6, có bộ dàn trang riêng, không dùng nhân trình duyệt.
@@ -18,7 +18,7 @@ Ribbon TrangDocx
 
 Tải tệp `.deb` ở mục **Releases**, rồi chạy:
 
-    sudo apt install ./trangdocx_0.9.0_amd64.deb
+    sudo apt install ./trangdocx_0.9.2_amd64.deb
 
 ## Đã làm được
 
@@ -33,12 +33,12 @@ Tải tệp `.deb` ở mục **Releases**, rồi chạy:
 ## Lỗi còn lại
 
 **Hiển thị**
-- Bảng nổi (có chữ bao quanh) bị đặt như bảng thường
-- Chú thích cuối trang dài chưa tách được sang trang sau
-- Hàng của bảng lồng cao chưa cắt được qua trang
+- Lưới ký tự (thu hẹp chữ) của văn bản tiếng Trung chưa áp dụng
+- Biểu đồ kiểu mới (treemap, thác nước, phễu...) chưa vẽ được
+- Bảng nằm trong khung (`framePr`) chưa nổi đúng chỗ
 - Thiếu phông của Microsoft nên phải thay phông, có thể lệch dòng, lệch trang
 - Một số hình vẽ, nhóm hình, biểu đồ, định dạng ảnh chưa hỗ trợ
-- Khoảng 1/6 số tệp thử còn lệch nặng; hơn 1/5 sai số trang
+- Trên bộ tệp chưa dùng để chỉnh lỗi: khoảng 1/9 lệch nặng, hơn 1/4 sai số trang
 
 **Lưu, khi sửa một chỗ rồi lưu** (thử 1.112 tệp)
 - 4 tệp cấu trúc bất thường bị mất chữ, trong đó 3 tệp mất sạch
@@ -64,6 +64,43 @@ Tải tệp `.deb` ở mục **Releases**, rồi chạy:
 
 ## Đã sửa
 
+**0.9.2, hiển thị**
+- Số mục và dấu đầu dòng nằm đúng điểm dừng tab, đúng đường chân chữ; thêm một số ký hiệu Wingdings
+- Bảng nổi rộng cả trang được ghim đúng chỗ, hai bảng nổi hẹp đứng cạnh nhau
+- Hộp chữ và hình: phông theo kiểu ký tự, thụt lề âm, khoảng cách đoạn, bóng đổ, kiểu hình theo chủ đề
+- Chân trang giữ đoạn trống ở cuối; lưới dòng của thân bài không còn làm chân trang cao lên
+- Khoảng cách đầu đoạn sau ngắt trang theo đúng chế độ tương thích của tệp
+- Không còn trang trắng thừa trước hình gần bằng cả trang hoặc sau dấu ngắt trang
+- Đánh số tiêu đề theo chương bị sai khi danh sách đặt lại số ở từng mức
+- Viền đoạn chiếm đúng chỗ, giữ đúng độ dày khi lấy từ kiểu; số dòng ở lề đếm liên tục, đúng vị trí
+- Chữ nâng cao, hạ thấp (`w:position`) không hiện, khiến x² thành "x2"
+- Danh sách chép từ web bị giãn gấp đôi
+- Bảng lồng khai không viền vẫn kẻ viền, không nằm giữa ô; chữ dọc trong ô nhô ra ngoài
+- Dòng căn đều chỉ có địa chỉ web hoặc mã lệnh bị kéo giãn từng chữ cái
+- Cụm kiểu "CM/GC", "và/hoặc" bị tách sau dấu "/"
+- "Calibri Light" và Verdana bị thay bằng phông lệch bề rộng
+- Tệp thừa ký tự rác sau phần nội dung không mở được
+- Tiêu đề bắt đầu bằng dấu ngắt trang bị đánh số hai lần
+- Hộp chữ mất chữ khi chữ nằm trong thẻ lồng (liên kết, thẻ thông minh, ô điều khiển)
+- WordArt kiểu cũ bị vẽ thêm viền và nền đè lên chữ
+- Biểu đồ trong tệp do thư viện ngoài (DocX) tạo không hiện
+- Cước chú quá to khi tệp không khai cỡ chữ; thiếu khoảng cách giữa các cước chú
+- Đoạn thụt treo: phím Tab không nhảy tới mốc thụt, sai vị trí sau khi xuống dòng tay
+- Dấu gạch nối không ngắt làm dòng cao vọt
+- Hình ở đầu, chân trang được Tab đẩy sang phải lại nằm bên trái
+- Đầu trang cao thiếu khoảng cách sau đoạn cuối, làm thân bài lệch lên
+
+**0.9.1, hiển thị**
+- Bảng nổi có chữ bao quanh; khung đoạn; viền trang theo từng phân đoạn
+- Chú thích cuối trang dài tách được qua trang, đúng phông và cỡ chữ của tệp; hàng bảng lồng cao cắt được qua trang
+- Lề đối xứng cho trang chẵn; lưới dòng; khoảng cách đoạn tính theo số dòng
+- Đầu/cuối trang: viền đoạn, tab căn giữa và căn phải, số trang ở mục lục
+- Ảnh trong nhóm hình kiểu Word cũ bị thu nhỏ thành một chấm; mũi tên bị lật ngược
+- Khoảng trắng trong phông SimSun, FangSong, KaiTi, SimHei hẹp hơn Word
+- Tiêu đề bị bỏ lại cuối trang khi chuỗi "đi liền đoạn sau" quá dài
+- Viền ô đã tắt vẫn hiện; kiểu kế thừa sai loại làm chữ bị đổi cỡ
+- Tệp lưu ra bị hỏng XML khi khai báo không gian tên nằm ở thân văn bản
+
 **0.9.0, hiển thị**
 - Hình vẽ, ảnh nổi, ảnh TIFF, hình mờ hiện sai hoặc không hiện
 - Đầu/cuối trang nhiều đoạn, có bảng, hình bị sai; số trang đặt trong khung bị lệch trái
@@ -86,16 +123,28 @@ Tải tệp `.deb` ở mục **Releases**, rồi chạy:
 
 ## Kết quả tự kiểm tra
 
-Chuẩn so sánh là OnlyOffice, **không phải Microsoft Word**. Thang điểm tự viết, chấm trên tệp `.docx`
-gom từ Internet và không dùng để chỉnh lỗi.
+Chuẩn so sánh là OnlyOffice, **không phải Microsoft Word**. Thang điểm tự viết, tệp `.docx` gom từ Internet.
 
-| Mở tệp (4.571 tệp) | TrangDocx | LibreOffice |
-|---|---|---|
-| Điểm trung bình (0–100) | 79,3 | 76,0 |
-| Đúng số trang | 77,5% | 70,9% |
-| Gần giống hệt (từ 90 điểm) | 45,5% | 47,4% |
-| Lệch nặng (dưới 50 điểm) | 17,0% | 23,7% |
-| Không mở được | 6 | 21 |
+2.000 tệp lấy ngẫu nhiên từ 15.124 tệp **không dùng để chỉnh lỗi** (phần lớn là văn bản pháp luật tiếng Trung,
+nên không đại diện cho mọi loại tài liệu):
+
+| Mở tệp | TrangDocx 0.9.1 | TrangDocx 0.9.0 | LibreOffice 24.2 |
+|---|---|---|---|
+| Điểm trung bình (0–100) | 72,6 | 64,3 | 46,5 |
+| Đúng số trang | 72,4% | 49,2% | 23,9% |
+| Gần giống hệt (từ 90 điểm) | 28,2% | 23,0% | 1,8% |
+| Lệch nặng (dưới 50 điểm) | 11,4% | 41,8% | 68,3% |
+
+4.571 tệp đa ngôn ngữ (**có dùng để chỉnh lỗi** ở bản 0.9.1, nên con số lạc quan hơn thực tế):
+
+| Mở tệp | TrangDocx 0.9.1 | TrangDocx 0.9.0 | LibreOffice 24.2 |
+|---|---|---|---|
+| Điểm trung bình (0–100) | 81,9 | 79,3 | 76,0 |
+| Đúng số trang | 84,6% | 77,5% | 70,9% |
+| Gần giống hệt (từ 90 điểm) | 47,0% | 45,5% | 47,4% |
+| Lệch nặng (dưới 50 điểm) | 7,6% | 17,0% | 23,7% |
+
+Lưu rồi mở lại, đo ở bản 0.9.0:
 
 | Lưu rồi mở lại (495 tệp) | TrangDocx | LibreOffice |
 |---|---|---|
