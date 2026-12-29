@@ -1,4 +1,24 @@
+<<<<<<< HEAD
 # TrangDocx 0.9.2
+=======
+## TrangDocx 0.9.2
+
+Bản này tập trung sửa hiển thị: bảng nổi, đầu/chân trang, cước chú, phím Tab, đánh số và hộp chữ.
+
+Trên 4.571 tệp dùng để chỉnh lỗi, lấy OnlyOffice làm mốc (không phải Microsoft Word):
+
+| | 0.9.1 | 0.9.2 |
+|---|---|---|
+| Điểm trung bình (0–100) | 81,9 | 83,4 |
+| Đúng số trang | 84,6% | 87,4% |
+| Lệch nặng (dưới 50 điểm) | 7,6% | 5,8% |
+
+Vì các tệp này được dùng để sửa lỗi nên số đo lạc quan hơn thực tế.
+
+*English: experimental native .docx editor for Linux (Debian 13, amd64), only partly compared with Microsoft Word PDF exports. Bug reports in English are welcome.*
+
+# TrangDocx 0.9.0
+>>>>>>> 3f08bcb166c3b2b4ed79023cb59731a6ee943bd6
 
 Trình soạn thảo `.docx` gọn nhẹ cho Linux, giao diện ribbon quen thuộc, tiếng Anh và tiếng Việt.
 Viết bằng C++17 và Qt 6, có bộ dàn trang riêng, không dùng nhân trình duyệt.
@@ -168,3 +188,5 @@ Mở **Issues**, ghi bản đang dùng, các bước gặp lỗi, kèm ảnh ch�
 - Định nghĩa hình (`geom/`): lấy từ Apache POI, giấy phép Apache 2.0
 
 TrangDocx là dự án độc lập, không liên quan đến Microsoft.
+
+Link VNLF :  https://vietnamlinuxfamily.net/u/ownertrangoffice
