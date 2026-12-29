@@ -127,7 +127,7 @@ void MainWindow::symbolDialog() {
         for (const QChar &c : group->currentData().toString()) {
             auto *it = new QListWidgetItem(QString(c), grid);
             it->setTextAlignment(Qt::AlignCenter);
-            it->setToolTip(QString("U+%1").arg(c.unicode(), 4, 16, QLatin1Char('0')).toUpper());
+            it->setToolTip(QString("U+%1").arg(uint(c.unicode()), 4, 16, QLatin1Char('0')).toUpper());
         }
     };
     connect(group, &QComboBox::currentIndexChanged, &d, fill);

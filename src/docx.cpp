@@ -595,7 +595,7 @@ struct Writer {
         if (ext) {  // Word không mở được tệp có địa chỉ liên kết chứa dấu cách hay ký tự cấm
             QString out;
             for (const QChar c : std::as_const(to))
-                if (c.unicode() <= 32 || QString("<>\"{}|^`").contains(c)) out += QString("%%1").arg(c.unicode(), 2, 16, QChar('0')).toUpper();
+                if (c.unicode() <= 32 || QString("<>\"{}|^`").contains(c)) out += QString("%%1").arg(uint(c.unicode()), 2, 16, QChar('0')).toUpper();
                 else out += c;
             to = out;
         }
