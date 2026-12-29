@@ -37,7 +37,7 @@ jobs:
           mkdir -p dist
           cp build/trangdocx.exe dist/
           DEPLOY=$(command -v windeployqt6 || command -v windeployqt-qt6 || command -v windeployqt)
-          "$DEPLOY" --release --compiler-runtime dist/trangdocx.exe
+          "$DEPLOY" --release --compiler-runtime --no-translations dist/trangdocx.exe
           # thư viện ngoài Qt: chép đến khi không còn thiếu
           for i in 1 2 3; do
             find dist -name '*.exe' -o -name '*.dll' | while read -r f; do ntldd -R "$f"; done \
