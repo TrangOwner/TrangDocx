@@ -1,3 +1,11 @@
+## Có gì mới trong v0.9.3
+
+- Sửa lỗi gõ tiếng Việt trong bảng: chữ bị chép sang ô khác hoặc kẹt không gõ được.
+- Sửa lệch dòng trên Windows: chiều cao dòng được đo lại cho gần với Word hơn.
+- Soát chính tả nhận cả hai kiểu bỏ dấu (hóa / hoá, thủy / thuỷ).
+- Thêm bản thử nghiệm cho Windows.
+
+**Lưu ý về bản Windows:** tôi không chắc bản Windows sẽ giống bản Linux. Bản Windows mới thử nghiệm, chưa được kiểm tra kỹ. Hãy làm việc trên bản sao của tệp quan trọng.
 
 # TrangDocx 0.9.2
 =======
