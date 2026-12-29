@@ -1,4 +1,4 @@
-<<<<<<< HEAD
+
 # TrangDocx 0.9.2
 =======
 ## TrangDocx 0.9.2
@@ -18,7 +18,7 @@ Vì các tệp này được dùng để sửa lỗi nên số đo lạc quan h�
 *English: experimental native .docx editor for Linux (Debian 13, amd64), only partly compared with Microsoft Word PDF exports. Bug reports in English are welcome.*
 
 # TrangDocx 0.9.0
->>>>>>> 3f08bcb166c3b2b4ed79023cb59731a6ee943bd6
+
 
 Trình soạn thảo `.docx` gọn nhẹ cho Linux, giao diện ribbon quen thuộc, tiếng Anh và tiếng Việt.
 Viết bằng C++17 và Qt 6, có bộ dàn trang riêng, không dùng nhân trình duyệt.
