@@ -1,0 +1,16 @@
+TrangDocx (experimental Windows build)
+TrangDocx: Mozilla Public License 2.0 (LICENSE.txt).
+Source code: the repository this build was made from.
+
+This folder also contains third-party files, each under its own license:
+  Qt 6 libraries ............ LGPL 3.0      https://www.qt.io
+  Hunspell, Hyphen .......... MPL 1.1 / GPL 2.0 / LGPL 2.1   https://hunspell.github.io
+  OpenSSL ................... Apache 2.0    https://www.openssl.org
+  zlib ...................... zlib license  https://zlib.net
+  GNU libiconv .............. LGPL 2.1      https://www.gnu.org/software/libiconv
+  GCC runtime ............... GPL 3.0 with runtime exception
+  Other DLLs from MSYS2 ..... https://packages.msys2.org
+  Dictionaries (data/) ...... from https://github.com/LibreOffice/dictionaries,
+                              licenses in data/licenses
+  Preset shape definitions .. Apache 2.0 (from Apache POI)
+  Fluent icons .............. MIT (Microsoft)

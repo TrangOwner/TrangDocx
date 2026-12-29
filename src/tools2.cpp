@@ -7,6 +7,7 @@
 #include <QtWidgets>
 #include <cmath>
 #include <hyphen.h>
+#include "paths.h"
 
 namespace {
 
@@ -610,7 +611,7 @@ void MainWindow::syncViewButtons() {
 // ---------- ngắt từ ----------
 // xoá hết dấu gạch tuỳ chọn, hoặc chèn chúng vào các từ tiếng Anh dài
 void MainWindow::hyphenate(bool on) {
-    HyphenDict *dict = on ? hnj_hyphen_load("/usr/share/hyphen/hyph_en_US.dic") : nullptr;
+    HyphenDict *dict = on ? hnj_hyphen_load(QFile::encodeName(dataFile("hyphen", "hyph_en_US.dic")).constData()) : nullptr;
     if (on && !dict) { QMessageBox::information(this, L("Ngắt từ"), L("Chưa cài từ điển ngắt từ (gói hyphen-en-us).")); return; }
     static const QRegularExpression word("(?<![\\p{L}\\x{AD}])[A-Za-z]{6,60}(?![\\p{L}\\x{AD}])");
     int done = 0;

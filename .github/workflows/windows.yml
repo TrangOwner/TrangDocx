@@ -1,0 +1,81 @@
+name: Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['src/**', 'geom/**', 'icons/**', 'packaging/**', 'CMakeLists.txt', '.github/workflows/windows.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: git
+          pacboy: >-
+            gcc:p cmake:p ninja:p pkgconf:p qt6-base:p qt6-svg:p qt6-imageformats:p qt6-translations:p
+            zlib:p openssl:p hunspell:p hyphen:p libiconv:p ntldd:p
+
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+
+      - name: Collect program files
+        run: |
+          mkdir -p dist
+          cp build/trangdocx.exe dist/
+          DEPLOY=$(command -v windeployqt6 || command -v windeployqt-qt6 || command -v windeployqt)
+          "$DEPLOY" --release --compiler-runtime dist/trangdocx.exe
+          # thư viện ngoài Qt: chép đến khi không còn thiếu
+          for i in 1 2 3; do
+            find dist -name '*.exe' -o -name '*.dll' | while read -r f; do ntldd -R "$f"; done \
+              | awk '/ucrt64/ {print $3}' | sort -u | while read -r dll; do
+                  u=$(cygpath -u "$dll"); [ -f "dist/$(basename "$u")" ] || cp "$u" dist/
+                done
+          done
+
+      - name: Add dictionaries and licenses
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/LibreOffice/dictionaries.git dic
+          git -C dic sparse-checkout set vi en
+          mkdir -p dist/data/hunspell dist/data/hyphen dist/data/mythes dist/data/licenses
+          cp dic/vi/vi_VN.aff dic/vi/vi_VN.dic dic/en/en_US.aff dic/en/en_US.dic dist/data/hunspell/
+          cp dic/en/hyph_en_US.dic dist/data/hyphen/
+          cp dic/en/th_en_US_v2.dat dist/data/mythes/
+          cp dic/vi/LICENSES-en.txt dist/data/licenses/vi.txt
+          cp dic/en/license.txt dist/data/licenses/en.txt
+          cp dic/en/README_en_US.txt dic/en/README_hyph_en_US.txt dic/en/WordNet_license.txt dist/data/licenses/
+          cp LICENSE dist/LICENSE.txt
+          cp packaging/NOTICE-windows.txt dist/NOTICE.txt
+          cp geom/LICENSE-Apache-2.0.txt dist/data/licenses/
+          cp icons/LICENSE.txt dist/data/licenses/fluent-icons.txt
+          cp packaging/trangdocx.iss dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TrangDocx-windows-x64
+          path: dist/
+
+      - name: Check that the program starts
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $p = Start-Process -FilePath "$PWD\dist\trangdocx.exe" -PassThru
+          Start-Sleep -Seconds 20
+          $p.Refresh()
+          if ($p.HasExited) { throw "trangdocx.exe exited with code $($p.ExitCode)" }
+          $title = $p.MainWindowTitle
+          Stop-Process -Id $p.Id
+          if ($title -cnotmatch "TrangDocx") { throw "main window not found (title: '$title')" }

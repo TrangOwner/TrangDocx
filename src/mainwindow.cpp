@@ -295,6 +295,9 @@ void MainWindow::newDoc() {
 static QString convertToDocx(const QString &f, QTemporaryDir &tmp) {
     QString soffice = QStandardPaths::findExecutable("soffice");
     if (soffice.isEmpty()) soffice = QStandardPaths::findExecutable("libreoffice");
+#ifdef Q_OS_WIN
+    if (soffice.isEmpty()) soffice = QStandardPaths::findExecutable("soffice", {qEnvironmentVariable("ProgramFiles") + "/LibreOffice/program"});
+#endif
     if (soffice.isEmpty()) return {};
     QProcess p;
     const QString profile = "-env:UserInstallation=" + QUrl::fromLocalFile(tmp.filePath("profile")).toString();

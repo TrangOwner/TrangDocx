@@ -670,6 +670,7 @@ static const char *TABLE[][2] = {
     {"Đã khoá chỉnh sửa. Lưu tệp để giữ thiết lập.", "Editing is restricted. Save the file to keep the setting."},
     {"Đã cho phép chỉnh sửa", "Editing is allowed again"},
     {"Chế độ đọc - bấm Esc để thoát", "Read mode - press Esc to leave"},
+    {"Bản Windows thử nghiệm chưa hỗ trợ đọc to.", "Read aloud is not available in the experimental Windows build."},
     {"Mở tệp .doc, .odt, .rtf cần có LibreOffice trên máy (sudo apt install libreoffice-writer).", "Opening .doc, .odt or .rtf needs LibreOffice (sudo apt install libreoffice-writer)."},
     {"Tài liệu (*.docx *.doc *.odt *.rtf *.txt)", "Documents (*.docx *.doc *.odt *.rtf *.txt)"},
     {"Tài liệu (*.docx *.docm *.dotx *.dotm *.doc *.odt *.rtf *.txt)", "Documents (*.docx *.docm *.dotx *.dotm *.doc *.odt *.rtf *.txt)"},

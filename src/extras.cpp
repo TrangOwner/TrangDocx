@@ -598,7 +598,13 @@ void MainWindow::readAloud() {
         speech->write(text.toUtf8());
         speech->closeWriteChannel();
     } else if (!spd.isEmpty()) speech->start(spd, {"-w", "-l", lang, "--", text});
-    else QMessageBox::information(this, L("Đọc to"), L("Cần cài giọng đọc: sudo apt install espeak-ng"));
+    else {
+#ifdef Q_OS_WIN
+        QMessageBox::information(this, L("Đọc to"), L("Bản Windows thử nghiệm chưa hỗ trợ đọc to."));
+#else
+        QMessageBox::information(this, L("Đọc to"), L("Cần cài giọng đọc: sudo apt install espeak-ng"));
+#endif
+    }
     if (speech->state() != QProcess::NotRunning) statusBar()->showMessage(L("Đang đọc... bấm Đọc to lần nữa để dừng"), 5000);
 }
 void MainWindow::openWeb(int where) {

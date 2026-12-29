@@ -11,6 +11,13 @@ void setupApp(QApplication &app) {
         for (const QString &k : before.allKeys()) now.setValue(k, before.value(k));
     }
     app.setStyle("Fusion");
+#ifdef Q_OS_WIN
+    // Windows có phông Microsoft thật: chỉ thay theo chiều ngược lại cho các tên phông Linux dùng trong chương trình
+    const QPair<const char *, const char *> own[] = {{"Liberation Serif", "Times New Roman"}, {"Liberation Sans", "Arial"},
+        {"Liberation Mono", "Courier New"}, {"Carlito", "Calibri"}, {"Caladea", "Cambria"}, {"DejaVu Sans", "Segoe UI Symbol"},
+        {"DejaVu Serif", "Cambria"}, {"DejaVu Sans Mono", "Consolas"}};
+    for (const auto &m : own) QFont::insertSubstitution(m.first, m.second);
+#else
     // Phông Microsoft không có sẵn trên Linux: dùng phông cùng số đo
     QFont::insertSubstitution("Times New Roman", "Liberation Serif");
     QFont::insertSubstitution("Arial", "Liberation Sans");
@@ -26,6 +33,7 @@ void setupApp(QApplication &app) {
         {"Segoe UI", "Liberation Sans"}, {"Trebuchet MS", "DejaVu Sans"}, {"Courier", "Liberation Mono"}};
     for (const auto &m : more)
         if (!families.contains(m.first)) QFont::insertSubstitution(m.first, m.second);
+#endif
     MainWindow::applySavedLanguage();
 }
 

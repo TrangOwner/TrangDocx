@@ -1,5 +1,6 @@
 #include "spell.h"
 #include <hunspell/hunspell.hxx>
+#include "paths.h"
 
 struct Speller::Dict {
     Hunspell h;
@@ -17,9 +18,9 @@ void Speller::reload() {
     const QList<QPair<QString, QString>> names{{"vi", "vi_VN"}, {"en", "en_US"}};
     for (const auto &n : names) {
         if (!want.contains(n.first)) continue;
-        const QString base = "/usr/share/hunspell/" + n.second;
+        const QString base = dataFile("hunspell", n.second);
         if (QFile::exists(base + ".dic") && QFile::exists(base + ".aff"))
-            dicts.push_back(std::make_shared<Dict>(QFile::encodeName(base + ".aff"), QFile::encodeName(base + ".dic")));
+            dicts.push_back(std::make_shared<Dict>(hunspellPath(base + ".aff"), hunspellPath(base + ".dic")));
     }
     const QStringList words = QSettings().value("userwords").toStringList();
     extra = QSet<QString>(words.begin(), words.end());
@@ -87,7 +88,7 @@ QVector<QPair<int, int>> Speller::check(const QString &text) {
     }
     return bad;
 }
-static QString thesaurusFile() { return "/usr/share/mythes/th_en_US_v2.dat"; }
+static QString thesaurusFile() { return dataFile("mythes", "th_en_US_v2.dat"); }
 bool Speller::hasThesaurus() { return QFile::exists(thesaurusFile()); }
 QStringList Speller::synonyms(const QString &word) {
     static QHash<QString, QStringList> all;
