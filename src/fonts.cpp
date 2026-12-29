@@ -49,10 +49,30 @@ double windowsLine(const QString &name) {
     return table.value(name.toLower(), 0);
 }
 QHash<QString, double> factors;  // chỉ chứa phông đang bị thay
+// hệ số để một dòng của phông face (Qt đo được) cao đúng bằng word; 1 nếu đã khớp
+double measuredFactor(const QString &face, double word) {
+    if (word <= 0) return 1.0;
+    QFont f(face);
+    f.setPixelSize(1000);
+    f.setHintingPreference(QFont::PreferNoHinting);
+    const QFontMetricsF m(f);
+    const double mine = (m.ascent() + m.descent() + qMax(0.0, m.leading())) / 1000;
+    return mine > 0.5 && std::fabs(word / mine - 1) > 0.008 ? qBound(0.8, word / mine, 1.6) : 1.0;
+}
 }  // namespace
 
 double lineFactor(const QString &family) {
-    return factors.isEmpty() ? 1.0 : factors.value(family.toLower(), 1.0);
+    const QString key = family.toLower();
+#ifdef Q_OS_WIN
+    // Windows: phông có sẵn trên máy nhưng Qt vẫn có thể đo dòng thấp hơn Word (thiếu khoảng hở dòng)
+    if (!factors.contains(key)) {
+        static QHash<QString, double> own;
+        auto it = own.constFind(key);
+        if (it == own.cend()) it = own.insert(key, measuredFactor(family, windowsLine(family)));
+        return *it;
+    }
+#endif
+    return factors.isEmpty() ? 1.0 : factors.value(key, 1.0);
 }
 
 void substituteFonts(const QByteArray &fontTable, const QByteArray &styles, const QByteArray &document) {
@@ -99,13 +119,7 @@ void substituteFonts(const QByteArray &fontTable, const QByteArray &styles, cons
         const QString to = have.contains(face.toLower()) ? face : have.contains(twin.toLower()) ? twin : stand(face, it.value(), have);
         if (to.isEmpty()) continue;
         QFont::insertSubstitution(it.key(), to);
-        if (const double word = windowsLine(face)) {
-            QFont f(to);
-            f.setPixelSize(1000);
-            f.setHintingPreference(QFont::PreferNoHinting);
-            const QFontMetricsF m(f);
-            const double mine = (m.ascent() + m.descent() + qMax(0.0, m.leading())) / 1000;
-            if (mine > 0.5 && std::fabs(word / mine - 1) > 0.008) factors.insert(it.key().toLower(), qBound(0.8, word / mine, 1.6));
-        }
+        const double factor = measuredFactor(to, windowsLine(face));
+        if (factor != 1.0) factors.insert(it.key().toLower(), factor);
     }
 }

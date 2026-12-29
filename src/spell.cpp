@@ -7,6 +7,27 @@ struct Speller::Dict {
     Dict(const QByteArray &aff, const QByteArray &dic) : h(aff.constData(), dic.constData()) {}
 };
 
+// Từ điển tiếng Việt chỉ có kiểu "hoá, khoẻ, thuỷ"; đổi "hóa, khỏe, thủy" (đặt dấu ở âm đầu vần mở) sang kiểu đó để tra
+static QString otherToneStyle(const QString &word) {
+    static const QString from = QStringLiteral("òóỏõọùúủũụ"), plain = QStringLiteral("ooooouuuuu"),
+                         second = QStringLiteral("àáảãạèéẻẽẹ"), uy = QStringLiteral("ỳýỷỹỵ");
+    QString w = word;
+    for (int i = 0; i + 1 < w.size(); i++) {
+        if (i + 2 < w.size() && w[i + 2].isLetter()) continue;  // chỉ khi vần kết thúc ở đó: "toàn" không đổi
+        const int t = int(from.indexOf(w[i].toLower()));
+        if (t < 0) continue;
+        const QChar next = w[i + 1].toLower();
+        QChar toned;
+        if (t < 5 && (next == 'a' || next == 'e')) toned = second[(next == 'a' ? 0 : 5) + t];
+        else if (t >= 5 && next == 'y' && !(i > 0 && w[i - 1].toLower() == 'q')) toned = uy[t - 5];
+        else continue;
+        const bool up0 = w[i].isUpper(), up1 = w[i + 1].isUpper();
+        w[i] = up0 ? plain[t].toUpper() : plain[t];
+        w[i + 1] = up1 ? toned.toUpper() : toned;
+    }
+    return w;
+}
+
 Speller &Speller::get() {
     static Speller s;
     return s;
@@ -30,9 +51,10 @@ bool Speller::ok(const QString &word) {
     const auto it = cache.constFind(word);
     if (it != cache.constEnd()) return *it;
     bool good = false;
-    const std::string w = word.normalized(QString::NormalizationForm_C).replace(QChar(0x2019), '\'').toStdString();
+    const QString nfc = word.normalized(QString::NormalizationForm_C).replace(QChar(0x2019), '\'');
+    const std::string w = nfc.toStdString(), alt = otherToneStyle(nfc).toStdString();
     for (auto &d : dicts)
-        if (d->h.spell(w)) { good = true; break; }
+        if (d->h.spell(w) || (alt != w && d->h.spell(alt))) { good = true; break; }
     if (cache.size() > 100000) cache.clear();
     cache.insert(word, good);
     return good;

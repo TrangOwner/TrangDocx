@@ -550,6 +550,41 @@ private slots:
         QApplication::sendEvent(e, &rep);
         QCOMPARE(p(0).text, QString("tiếng ViệT"));
     }
+    void compositionStaysInCell() {
+        Editor *ed = w.editor();
+        ed->selectAll(); key(Qt::Key_Delete);
+        ed->setFocus();
+        ed->insertTable(3, 3);
+        auto caret = [&] { return ed->inputMethodQuery(Qt::ImCursorRectangle).toRect().center() - ed->viewport()->pos(); };
+        auto text = [&] { return ed->inputMethodQuery(Qt::ImSurroundingText).toString(); };
+        const QPoint one = caret();
+        key(Qt::Key_Tab);
+        const QPoint two = caret();
+        QTest::mouseClick(ed->viewport(), Qt::LeftButton, Qt::NoModifier, one);
+        const QImage blank = ed->viewport()->grab().toImage();
+        QInputMethodEvent pre("CFD", {});
+        QApplication::sendEvent(ed, &pre);
+        QVERIFY(ed->viewport()->grab().toImage() != blank);  // chữ đang soạn phải hiện trong ô
+        QTest::mouseClick(ed->viewport(), Qt::LeftButton, Qt::NoModifier, two);
+        QCOMPARE(text(), QString());  // ô mới không mang theo chữ cũ
+        QTest::mouseClick(ed->viewport(), Qt::LeftButton, Qt::NoModifier, one);
+        QCOMPARE(text(), QString("CFD"));  // ô cũ giữ chữ thật
+        QInputMethodEvent more("x", {});
+        QApplication::sendEvent(ed, &more);
+        key(Qt::Key_Tab);
+        QCOMPARE(text(), QString());
+        QTest::mouseClick(ed->viewport(), Qt::LeftButton, Qt::NoModifier, one);
+        QCOMPARE(text(), QString("xCFD"));  // bấm vào đầu ô nên chữ mới đứng trước
+        key(Qt::Key_End);
+        key(Qt::Key_Return);  // ô có hai đoạn: chữ đang soạn vẫn phải hiện
+        const QImage two_paras = ed->viewport()->grab().toImage();
+        QInputMethodEvent again("abc", {});
+        QApplication::sendEvent(ed, &again);
+        QVERIFY(ed->viewport()->grab().toImage() != two_paras);
+        ed->commitTyping();
+        QCOMPARE(text(), QStringLiteral("xCFD\u2029abc"));  // cả ô là một chuỗi, U+2029 ngăn hai đoạn
+        ed->modified = false;
+    }
     void fontButtons() {
         fresh("dam nghieng");
         e->selectAll();

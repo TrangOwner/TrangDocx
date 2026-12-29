@@ -92,6 +92,7 @@ public:
 
     // chỉnh sửa
     void change(std::function<void()> fn, int mergeKind = 0);
+    void commitTyping();  // chốt chữ đang gõ dở qua bộ gõ
     void insertText(const QString &s, int mergeKind = 0);
     void newParagraph();
     void deleteSelection();

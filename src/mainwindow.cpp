@@ -235,6 +235,7 @@ static void keepBackup(const QString &path, bool secret) {
     for (int i = 40; i < all.size(); i++) QFile::remove(all[i].absoluteFilePath());  // giữ 40 bản mới nhất
 }
 bool MainWindow::save() {
+    ed->commitTyping();
     if (path.isEmpty() || foreign) return saveAs();
     keepBackup(path, !ed->doc.password.isEmpty());
     QString err;

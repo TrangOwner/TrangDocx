@@ -1710,10 +1710,10 @@ static QRgb cellFill(const Block &bl, int idx) {
 
 Laid *Editor::lay(Para &p, double width, const std::function<void(int, double, double &, double &)> &fit) {
     const bool cap = p.pf.dropCap > 1 && p.len() > 1 && !p.pf.list && (p.text[0].isLetterOrNumber() || p.text[0].isPunct()) && doc.formats[p.fmt.first()].raw.isEmpty();
-    if (!fit && !cap && p.cache && p.cache->width == width) return p.cache.get();
-    auto l = std::make_shared<Laid>();
-    l->width = fit || cap ? -1 : width;  // phụ thuộc vị trí thì không dùng lại
     const bool pre = !preedit.isEmpty() && &p == &para(cur);
+    if (!fit && !cap && !pre && p.cache && p.cache->width == width) return p.cache.get();
+    auto l = std::make_shared<Laid>();
+    l->width = fit || cap || pre ? -1 : width;  // phụ thuộc vị trí (hoặc có chữ đang soạn) thì không dùng lại
     CharFmt base = doc.formats[p.fmt.isEmpty() ? p.endFmt : p.fmt.first()];
     QTextLayout &t = l->layout;
     // ký tự giữ chỗ (U+2060) nhiều phông không có, Qt sẽ mượn phông khác cao hơn làm dãn dòng: đổi sang U+200D
@@ -4218,7 +4218,26 @@ void Editor::vertical(int dir, bool keep) {
 }
 
 // ---------- sự kiện ----------
+// Chốt chữ còn đang soạn trong bộ gõ ngay tại chỗ con trỏ. Qt trên Windows không làm gì khi gọi commit(),
+// nếu không tự chốt thì chữ dở sẽ đi theo con trỏ sang đoạn/ô khác.
+void Editor::commitTyping() {
+    if (preedit.isEmpty()) return;
+    QGuiApplication::inputMethod()->commit();  // IBus, Fcitx
+    if (!preedit.isEmpty()) QGuiApplication::inputMethod()->reset();  // Windows: gửi chữ về rồi huỷ lượt gõ
+    if (preedit.isEmpty()) return;
+    const QString text = preedit;
+    preedit.clear();
+    if (paraAt(cur)) {
+        para(cur).touch();
+        insertText(text, 1);
+    }
+}
 bool Editor::event(QEvent *e) {
+    if (e->type() == QEvent::FocusOut) commitTyping();
+    else if (e->type() == QEvent::ShortcutOverride && (static_cast<QKeyEvent *>(e)->modifiers() & Qt::ControlModifier)) {
+        const int key = static_cast<QKeyEvent *>(e)->key();
+        if (key != Qt::Key_Control && key != Qt::Key_Shift && key != Qt::Key_Alt && key != Qt::Key_AltGr && key != Qt::Key_Meta) commitTyping();
+    }
     if (e->type() == QEvent::KeyPress) {
         auto *k = static_cast<QKeyEvent *>(e);
         if (k->key() == Qt::Key_Tab || k->key() == Qt::Key_Backtab) { keyPressEvent(k); return true; }
@@ -4226,6 +4245,10 @@ bool Editor::event(QEvent *e) {
     return QAbstractScrollArea::event(e);
 }
 void Editor::keyPressEvent(QKeyEvent *e) {
+    switch (e->key()) {  // phím bổ trợ không chốt chữ: giữ Shift để gõ chữ hoa giữa từ
+    case Qt::Key_Shift: case Qt::Key_Control: case Qt::Key_Alt: case Qt::Key_AltGr: case Qt::Key_Meta: case Qt::Key_CapsLock: case Qt::Key_unknown: case 0: break;
+    default: commitTyping();
+    }
     const bool shift = e->modifiers() & Qt::ShiftModifier;
     const bool ctrl = e->modifiers() & Qt::ControlModifier;
     const Para *q = paraAt(cur);
@@ -4348,9 +4371,9 @@ void Editor::mousePressEvent(QMouseEvent *e) {
             return;
         }
     }
+    commitTyping();  // chốt chữ đang gõ dở trước khi con trỏ đi chỗ khác
     Pos p = hit(e->position());
     if (e->button() == Qt::RightButton && hasSel() && !(p < qMin(cur, anc)) && !(qMax(cur, anc) < p)) return;
-    if (!preedit.isEmpty()) QGuiApplication::inputMethod()->commit();
     moveTo(p, e->modifiers() & Qt::ShiftModifier);
     if (e->button() == Qt::LeftButton && !readOnly && selectedObject() && !hasSel()) {
         drag = 1;
