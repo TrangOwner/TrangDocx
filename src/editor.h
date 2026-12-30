@@ -54,6 +54,7 @@ QFont qfontFor(const CharFmt &c);
 class Editor : public QAbstractScrollArea {
     Q_OBJECT
 public:
+    void endUndoStep() { lastMerge = 0; }  // lần gõ sau thành một bước hoàn tác riêng
     explicit Editor(QWidget *parent = nullptr);
     Doc doc;
     Pos cur, anc;
@@ -86,6 +87,7 @@ public:
     CharFmt currentFmt() const;
     ParaFmt currentPara() const;
     const Para *paraAt(const Pos &p) const;
+    Para &editPara(const Pos &p) { return para(p); }  // chỉ dùng bên trong change()
     // công thức ngay tại (hoặc ngay trước) vị trí p; trả về đoạn chữ giữ nó
     bool equationAt(const Pos &p, Pos *from, Pos *to, QString *raw = nullptr) const;
     // đoạn giữ nguyên tại p mà XML khớp điều kiện (biểu đồ, SmartArt, bảng lồng...)
@@ -204,8 +206,26 @@ protected:
     void wheelEvent(QWheelEvent *) override;
 
 private:
-    struct Snap { QVector<Block> blocks; QString header, footer; int pageNum; bool diffFirst; Pos cur, anc; PageSetup page; Theme theme; QVector<CharFmt> formats; QVector<Comment> comments; QMap<int, QString> notes, noteRaw; QString finalPgNum, finalType; QVector<ParaFmt> cellParas; };
-    QList<Snap> undoStack, redoStack;
+    struct Snap { QVector<Block> blocks; QString header, footer; int pageNum; bool diffFirst; Pos cur, anc; PageSetup page; Theme theme; QVector<CharFmt> formats; QVector<Comment> comments; QMap<int, QString> notes, noteRaw; QString finalPgNum, finalType; QVector<ParaFmt> cellParas;
+        // Bước đã thu gọn (at >= 0): blocks chỉ giữ các khối cũ tại at, thay cho newCount khối của bản mới hơn liền sau.
+        int at = -1, newCount = 0;
+        int formatCount = -1;  // >= 0: formats là đoạn đầu của bản mới hơn, chỉ cần nhớ độ dài
+        qsizetype bytes = 0; };
+    // Ngăn hoàn tác: chỉ bản trên cùng là đầy đủ, các bản dưới chỉ giữ phần khác với bản ngay trên nó,
+    // nên giữ được hàng nghìn bước mà bộ nhớ không phình theo cỡ tài liệu.
+    class History {
+    public:
+        void push(const Snap &s);
+        Snap takeLast();
+        void clear() { list.clear(); total = 0; }
+        bool isEmpty() const { return list.isEmpty(); }
+        qsizetype count() const { return list.size(); }
+        qsizetype used() const { return total; }
+    private:
+        QList<Snap> list;
+        qsizetype total = 0;
+    };
+    History undoStack, redoStack;
     int lastMerge = 0;
     int pages = 1;
     int typingFmt = -1;

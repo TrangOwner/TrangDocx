@@ -437,17 +437,19 @@ static QString tidySect(const QString &sect) {
 static QByteArray blockSig(const Doc &d, const Block &b) {
     QByteArray out;
     QDataStream s(&out, QIODevice::WriteOnly);
+    // chuỗi rỗng và chuỗi chưa gán là một: QDataStream ghi khác nhau làm khối chưa sửa bị ghi lại, mất XML gốc
+    auto str = [](const QString &x) { return x.isNull() ? QStringLiteral("") : x; };
     auto para = [&](const Para &p) {
         const ParaFmt &f = p.pf;
-        s << p.text << f.align << f.indent << f.firstLine << f.indentRight << f.spacing << f.lineRule << f.lineH << f.before << f.after << f.list << f.level
-          << f.dropCap << quint32(f.shading) << f.border << f.style << f.bookmark << f.toc << f.sect << f.pAttrs << f.markRev;
+        s << str(p.text) << f.align << f.indent << f.firstLine << f.indentRight << f.spacing << f.lineRule << f.lineH << f.before << f.after << f.list << f.level
+          << f.dropCap << quint32(f.shading) << f.border << f.style << str(f.bookmark) << f.toc << str(f.sect) << str(f.pAttrs) << str(f.markRev);
         int last = -1;
         for (int i = 0; i < p.len(); i++) {
             if (p.fmt[i] == last) continue;
             last = p.fmt[i];
             const CharFmt &c = d.formats[last];
-            s << i << c.font << c.size << c.bold << c.italic << c.underline << c.strike << c.vert << quint32(c.color) << quint32(c.highlight)
-              << c.link << c.outline << c.shadow << c.comment << c.raw << c.rExtra << c.rAttrs << c.sdt << c.rev << c.hAttrs;
+            s << i << str(c.font) << c.size << c.bold << c.italic << c.underline << c.strike << c.vert << quint32(c.color) << quint32(c.highlight)
+              << str(c.link) << c.outline << c.shadow << c.comment << str(c.raw) << str(c.rExtra) << str(c.rAttrs) << str(c.sdt) << str(c.rev) << str(c.hAttrs);
             if (c.cellPara > 0 && c.cellPara <= d.cellParas.size())  // các đoạn sau trong ô bảng
                 s << c.cellPara << paraValues(d.cellParas[c.cellPara - 1]) << d.cellParas[c.cellPara - 1].style;
         }

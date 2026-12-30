@@ -122,9 +122,10 @@ void MainWindow::editSmartArtDialog() {
     CharFmt f = d.formats[ed->paraAt(from)->fmt[from.o]];
     f.raw = raw;
     ed->change([&] {
-        Para *q = const_cast<Para *>(ed->paraAt(from));
+        Para *q = &ed->editPara(from);  // phải lấy qua para() (không const) để tách khỏi bản Ctrl+Z đang dùng chung dữ liệu
         const int index = ed->doc.intern(f);
         for (int i = from.o; i < to.o; i++) q->fmt[i] = index;
+        q->touch();
         ed->cur = ed->anc = from;
     });
     ed->setFocus();

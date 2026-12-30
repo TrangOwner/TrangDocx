@@ -145,11 +145,12 @@ void MainWindow::editNestedDialog(Editor *host) {
     f.raw = made.isEmpty() ? QString() : before + made + after;  // xoá hết bảng thì bỏ luôn
     const QString text = host->paraAt(from)->text.mid(from.o, to.o - from.o);
     host->change([&] {
-        Para *q = const_cast<Para *>(host->paraAt(from));
+        Para *q = &host->editPara(from);  // phải lấy qua para() (không const) để tách khỏi bản Ctrl+Z đang dùng chung dữ liệu
         if (f.raw.isEmpty()) q->remove(from.o, to.o - from.o);
         else {
             const int index = host->doc.intern(f);
             for (int i = from.o; i < to.o; i++) q->fmt[i] = index;
+            q->touch();  // không có lệnh này thì màn hình vẫn vẽ bảng cũ
         }
         host->cur = host->anc = from;
     });

@@ -181,6 +181,96 @@ private slots:
         QVERIFY(bad == 0);
     }
     // TVNESTDIR: tệp có bảng lồng; mở cửa sổ sửa, gõ một chữ, lưu rồi mở lại
+    // Hoàn tác nhiều bước phải trả lại đúng từng trạng thái đã qua, làm lại cũng vậy.
+    // TVUNDO: thư mục tệp .docx để thử thêm trên tài liệu thật.
+    void undoExact() {
+        QStringList files{QString()};
+        const QString dirName = qEnvironmentVariable("TVUNDO");
+        for (const QString &n : QDir(dirName).entryList({"*.docx"}, QDir::Files))
+            if (!dirName.isEmpty()) files << dirName + "/" + n;
+        const int rounds = qEnvironmentVariableIsSet("TVROUNDS") ? qEnvironmentVariableIntValue("TVROUNDS") : 120;
+        int tried = 0, bad = 0;
+        for (const QString &f : std::as_const(files)) {
+            if (f.isEmpty()) {
+                fresh("Một\nHai\nBa\n");
+                Block t;
+                t.kind = Block::Table;
+                t.rows = t.cols = 3;
+                t.cells.resize(9);
+                t.colFrac = {0.3, 0.3, 0.4};
+                e->insertBlock(t);
+                e->reset(e->doc);
+            } else {
+                e->modified = false;
+                if (!w.openFile(f, true) || e->readOnly) continue;
+            }
+            tried++;
+            QRandomGenerator r(7);
+            auto any = [&]() {
+                const int b = r.bounded(int(qMin<qsizetype>(e->doc.blocks.size(), 30)));
+                const Block &k = e->doc.blocks[b];
+                if (k.kind == Block::Table && !k.cells.isEmpty()) {
+                    const int c = r.bounded(int(k.cells.size()));
+                    return Pos{b, c, r.bounded(k.cells[c].len() + 1)};
+                }
+                return Pos{b, -1, k.kind == Block::Text ? r.bounded(k.para.len() + 1) : 0};
+            };
+            const QString out = dir.filePath("undo.docx");
+            auto state = [&] {
+                QString err;
+                if (!saveDocx(e->doc, out, &err)) return QByteArray("?");
+                QFile g(out);
+                QHash<QString, QByteArray> z;
+                if (!g.open(QIODevice::ReadOnly) || !zip::unpack(g.readAll(), z)) return QByteArray("?");
+                return z.value("word/document.xml");
+            };
+            QList<QByteArray> seen{state()};
+            for (int it = 0; it < rounds; it++) {
+                const int what = r.bounded(8);
+                e->endUndoStep();
+                e->cur = e->anc = any();
+                if (what < 3 && r.bounded(2)) e->anc = any();
+                if (what < 3) key(r.bounded(2) ? Qt::Key_Delete : Qt::Key_Backspace);
+                else if (what == 3) e->tableOp(r.bounded(5));
+                else if (what == 4) type("xin ");
+                else if (what == 5) type("\n");
+                else e->formatChars([](CharFmt &c) { c.bold = !c.bold; });
+                const QByteArray now = state();
+                if (now != seen.last()) seen << now;
+            }
+            // hoàn tác hết phải về nguyên bản (một thao tác có thể gồm hai bước nên không so từng bước ở đây)
+            for (int i = 0; i < rounds * 8; i++) e->undo();
+            const bool back = state() == seen.first();
+            for (int i = 0; i < rounds * 8; i++) e->redo();
+            const bool again = state() == seen.last();
+            for (int i = 0; i < rounds * 8; i++) e->undo();
+            if (!back || !again || state() != seen.first()) { bad++; qWarning() << "sai" << f << back << again; }
+        }
+        qInfo() << "tài liệu" << tried << "sai" << bad;
+        e->modified = false;
+        QCOMPARE(bad, 0);
+    }
+    // gõ hàng nghìn bước vào tài liệu dài vẫn hoàn tác được tới đầu
+    void undoThousandsOfSteps() {
+        Doc d;
+        d.blocks.clear();
+        for (int i = 0; i < 3000; i++) {
+            Block b;
+            b.para.insert(0, QString("Đoạn số %1").arg(i), 0);
+            d.blocks << b;
+        }
+        e->reset(d);
+        for (int i = 0; i < 1200; i++) {
+            e->cur = e->anc = {i, -1, 0};
+            e->formatParas([](ParaFmt &p) { p.align = 1; });
+        }
+        for (int i = 0; i < 1200; i++) e->undo();
+        int left = 0;
+        for (const Block &b : std::as_const(e->doc.blocks)) left += b.para.pf.align != 0;
+        QCOMPARE(left, 0);
+        QCOMPARE(e->doc.blocks.size(), 3000);
+        e->modified = false;
+    }
     void nestedCorpus() {
         const QString dir = qEnvironmentVariable("TVNESTDIR");
         if (dir.isEmpty()) QSKIP("không có TVNESTDIR");
@@ -289,8 +379,11 @@ private slots:
                 qobject_cast<QDialog *>(top)->accept();
             }
         });
+        QApplication::processEvents();
+        const QImage was = e->viewport()->grab().toImage();
         emit e->editNestedTable();
         QTest::qWait(900);
+        QVERIFY(e->viewport()->grab().toImage() != was);  // màn hình phải vẽ lại nội dung mới
         QString raw;
         QVERIFY(e->nestedAt({at, 1, 0}, nullptr, nullptr, &raw));
         QVERIFY2(raw.contains("Chữ trong"), qPrintable(raw.left(600)));
@@ -298,6 +391,31 @@ private slots:
         // đổi bề rộng ảnh
         e->resizeInline({at, 0, 5}, 72);
         QString pic;
+        QVERIFY(e->inlinePictureAt({at, 0, 5}, nullptr, nullptr, &pic));
+        QVERIFY(pic.contains("cx=\"914400\""));
+        // Ctrl+Z sau khi đổi cỡ ảnh và sửa bảng lồng: phải về đúng như trước, không trỏ tới định dạng không có
+        auto sound = [&] {
+            const int n = int(e->doc.formats.size());
+            for (const Block &k : e->doc.blocks) {
+                for (int i : k.para.fmt) if (i < 0 || i >= n) return false;
+                for (const Para &q : k.cells)
+                    for (int i : q.fmt) if (i < 0 || i >= n) return false;
+            }
+            return true;
+        };
+        e->undo();
+        QVERIFY2(sound(), "hoàn tác đổi cỡ ảnh làm hỏng dữ liệu");
+        QVERIFY(e->inlinePictureAt({at, 0, 5}, nullptr, nullptr, &pic));
+        QVERIFY2(!pic.contains("cx=\"914400\""), "Ctrl+Z không trả lại cỡ ảnh");
+        e->undo();
+        QVERIFY2(sound(), "hoàn tác sửa bảng lồng làm hỏng dữ liệu");
+        QVERIFY(e->nestedAt({at, 1, 0}, nullptr, nullptr, &raw));
+        QVERIFY2(!raw.contains("Chữ trong"), "Ctrl+Z không trả lại bảng lồng");
+        e->redo();
+        e->redo();
+        QVERIFY(sound());
+        QVERIFY(e->nestedAt({at, 1, 0}, nullptr, nullptr, &raw));
+        QVERIFY(raw.contains("Chữ trong"));
         QVERIFY(e->inlinePictureAt({at, 0, 5}, nullptr, nullptr, &pic));
         QVERIFY(pic.contains("cx=\"914400\""));
         const QString out = qEnvironmentVariable("TVOUT2", QDir::tempPath() + "/tvnested.docx");

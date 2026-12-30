@@ -300,14 +300,102 @@ int Editor::wordCount() const {
 }
 
 // ---------- hoàn tác ----------
+// ---------- ngăn hoàn tác ----------
+// So mọi trường được lưu trong tệp hoặc người dùng đổi được; các trường chỉ do dàn trang ghi (cache, lift, trim...)
+// bỏ qua. THÊM TRƯỜNG MỚI vào Block, Para, ParaFmt, Picture, TableLook thì phải thêm ở đây, nếu không hoàn tác sẽ sót.
+static bool sameParaFmt(const ParaFmt &a, const ParaFmt &b) {
+#define EQ(f) a.f == b.f
+    return EQ(align) && EQ(indent) && EQ(firstLine) && EQ(indentRight) && EQ(spacing) && EQ(before) && EQ(after) && EQ(keepNext) &&
+           EQ(keepLines) && EQ(widow) && EQ(lineRule) && EQ(lineH) && EQ(list) && EQ(level) && EQ(dropCap) && EQ(shading) && EQ(border) &&
+           EQ(borderColor) && EQ(bdr) && EQ(tabs) && EQ(contextual) && EQ(autoGap) && EQ(hr) && EQ(rtl) && EQ(markRev) && EQ(style) &&
+           EQ(bookmark) && EQ(toc) && EQ(pStyle) && EQ(pStyleKind) && EQ(numId) && EQ(numList) && EQ(pExtra) && EQ(pAttrs) && EQ(sect) &&
+           EQ(orig) && EQ(capXml);
+}
+static bool samePara(const Para &a, const Para &b) {
+    return EQ(text) && EQ(fmt) && EQ(endFmt) && EQ(onDark) && sameParaFmt(a.pf, b.pf);
+}
+static bool sameLook(const TableLook &a, const TableLook &b) {
+    return EQ(header) && EQ(known) && EQ(valign) && std::equal(a.mar, a.mar + 4, b.mar) && EQ(fill) && EQ(firstRow) && EQ(firstCol) &&
+           EQ(lastRow) && EQ(band) && EQ(line) && EQ(headLine) && EQ(lineW) && EQ(headW) && EQ(lines) && EQ(bandEdges) && EQ(bandLine) &&
+           EQ(bandEdgeW) && EQ(doubles) && EQ(dashed) && EQ(dotted) && std::equal(a.sideW, a.sideW + 6, b.sideW) &&
+           std::equal(a.sideC, a.sideC + 6, b.sideC);
+}
+static bool samePicture(const Picture &a, const Picture &b) {
+    return EQ(gfx) && EQ(prst) && EQ(bytes) && EQ(ext) && a.image.cacheKey() == b.image.cacheKey() && EQ(w) && EQ(h) && EQ(align) &&
+           EQ(shape) && EQ(text) && EQ(alt) && EQ(fill) && EQ(line) && EQ(rot) && EQ(halign) && EQ(wrap) && EQ(x) && EQ(y) && EQ(z) &&
+           EQ(hrel) && EQ(vrel) && EQ(valign) && EQ(ox) && EQ(oy) && EQ(lx) && EQ(ly) && EQ(orig) && EQ(origSig) && EQ(origRefs) && EQ(origText);
+}
+static bool sameBlock(const Block &a, const Block &b) {
+    if (!(EQ(kind) && EQ(column) && EQ(join) && EQ(rows) && EQ(cols) && a.cells.size() == b.cells.size())) return false;
+    if (!(samePara(a.para, b.para) && samePicture(a.pic, b.pic) && sameLook(a.look, b.look))) return false;
+    for (qsizetype i = 0; i < a.cells.size(); i++)
+        if (!samePara(a.cells[i], b.cells[i])) return false;
+    return EQ(colFrac) && EQ(span) && EQ(vm) && EQ(tcExtra) && EQ(trPr) && EQ(tblPr) && EQ(gridXml) && EQ(gridFrac) && EQ(pbb) &&
+           EQ(pbbStyle) && EQ(gridW) && EQ(sdt) && EQ(before) && EQ(after) && EQ(raw) && EQ(group) && EQ(groupSize) && EQ(sig);
+#undef EQ
+}
+
+void Editor::History::push(const Snap &s) {
+    if (!list.isEmpty()) {  // thu gọn bản đang trên cùng so với bản mới
+        Snap &o = list.last();
+        const qsizetype n = o.blocks.size(), m = s.blocks.size(), most = qMin(n, m);
+        qsizetype head = 0, tail = 0;
+        while (head < most && sameBlock(o.blocks[head], s.blocks[head])) head++;
+        while (tail < most - head && sameBlock(o.blocks[n - 1 - tail], s.blocks[m - 1 - tail])) tail++;
+        o.at = int(head);
+        o.newCount = int(m - head - tail);
+        o.blocks = o.blocks.mid(head, n - head - tail);
+        o.blocks.squeeze();
+        o.bytes = sizeof(Snap);
+        auto weigh = [&](Para &p) {
+            p.cache.reset();  // kết quả dàn dòng tốn bộ nhớ, dàn lại được
+            o.bytes += sizeof(Para) + p.text.size() * 6;
+        };
+        for (Block &k : o.blocks) {
+            o.bytes += sizeof(Block) + k.raw.size() * 2;
+            weigh(k.para);
+            for (Para &p : k.cells) weigh(p);
+        }
+        if (o.formats.size() <= s.formats.size() && std::equal(o.formats.cbegin(), o.formats.cend(), s.formats.cbegin())) {
+            o.formatCount = int(o.formats.size());
+            o.formats = {};
+        } else o.bytes += o.formats.size() * qsizetype(sizeof(CharFmt));
+        if (o.comments.constData() != s.comments.constData()) o.bytes += o.comments.size() * qsizetype(sizeof(Comment) + 200);
+        if (o.cellParas.constData() != s.cellParas.constData()) o.bytes += o.cellParas.size() * qsizetype(sizeof(ParaFmt));
+        total += o.bytes;
+    }
+    list.append(s);
+    while (list.size() > 1 && (total > (qsizetype(200) << 20) || list.size() > 20000)) total -= list.takeFirst().bytes;
+}
+
+Editor::Snap Editor::History::takeLast() {
+    Snap s = list.takeLast();
+    if (!list.isEmpty()) {  // dựng lại bản đầy đủ cho bản bên dưới
+        Snap &o = list.last();
+        total -= o.bytes;
+        o.bytes = 0;
+        QVector<Block> all;
+        all.reserve(s.blocks.size() - o.newCount + o.blocks.size());
+        for (qsizetype i = 0; i < o.at; i++) all.append(s.blocks[i]);
+        all += o.blocks;
+        for (qsizetype i = o.at + o.newCount; i < s.blocks.size(); i++) all.append(s.blocks[i]);
+        o.blocks = all;
+        o.at = -1;
+        if (o.formatCount < 0)  // định dạng đã bị sửa tại chỗ (đổi chủ đề...): bỏ kết quả dàn dòng cũ
+            for (Block &k : o.blocks) {
+                k.para.cache.reset();
+                for (Para &p : k.cells) p.cache.reset();
+            }
+        if (o.formatCount >= 0) o.formats = s.formats.mid(0, o.formatCount);
+        o.formatCount = -1;
+    }
+    return s;
+}
+
 void Editor::change(std::function<void()> fn, int mergeKind) {
     if (readOnly) { emit notice(L("Tài liệu đang ở chế độ chỉ đọc")); return; }
     if (!(mergeKind && mergeKind == lastMerge)) {
-        undoStack.append(snap());
-        // mỗi bản chụp chép cả danh sách khối: tài liệu càng lớn càng giữ ít bước để bộ nhớ không phình (khoảng 160 MB)
-        const qsizetype cost = doc.blocks.size() * qsizetype(sizeof(Block)) + doc.formats.size() * qsizetype(sizeof(CharFmt)) + 1;
-        const qsizetype keep = qBound(qsizetype(40), (qsizetype(160) << 20) / cost, qsizetype(300));
-        while (undoStack.size() > keep) undoStack.removeFirst();
+        undoStack.push(snap());
     }
     lastMerge = mergeKind;
     redoStack.clear();
@@ -335,12 +423,12 @@ void Editor::restore(const Snap &s) {
 }
 void Editor::undo() {
     if (readOnly || undoStack.isEmpty()) return;
-    redoStack.append(snap());
+    redoStack.push(snap());
     restore(undoStack.takeLast());
 }
 void Editor::redo() {
     if (redoStack.isEmpty()) return;
-    undoStack.append(snap());
+    undoStack.push(snap());
     restore(redoStack.takeLast());
 }
 
@@ -1213,11 +1301,12 @@ void Editor::resizeInline(const Pos &at, double widthPt) {
     static const QRegularExpression inner("<a:ext cx=\"\\d+\" cy=\"\\d+\"\\s*/>");
     raw.replace(inner, "<a:ext cx=\"" + cx + "\" cy=\"" + cy + "\"/>");
     change([&] {
-        Para *q = const_cast<Para *>(paraAt(from));
+        Para *q = &para(from);  // phải lấy qua para() (không const) để tách khỏi bản Ctrl+Z đang dùng chung dữ liệu
         CharFmt f = doc.formats[q->fmt[from.o]];
         f.raw = raw;
         const int made = doc.intern(f);
         for (int i = from.o; i < to.o; i++) q->fmt[i] = made;
+        q->touch();
     });
 }
 void Editor::tableOp(int op) {
@@ -5066,7 +5155,7 @@ void Editor::mouseMoveEvent(QMouseEvent *e) {
         const QPointF d = (e->position() - dragFrom) / scale() / K;
         if (!dragged && (e->position() - dragFrom).manhattanLength() < 4) return;
         if (drag == 1 && dragPic.wrap == 0) return;  // ảnh trong dòng: đổi L("Ngắt dòng chữ") rồi mới kéo
-        if (!dragged) { undoStack.append(snap()); redoStack.clear(); lastMerge = 0; dragged = true; }
+        if (!dragged) { undoStack.push(snap()); redoStack.clear(); lastMerge = 0; dragged = true; }
         Picture &p = doc.blocks[cur.b].pic;
         if (drag == 1) {
             p.x = dragPic.x + d.x();
