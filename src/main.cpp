@@ -23,7 +23,8 @@ void setupApp(QApplication &app) {
     QFont::insertSubstitution("Arial", "Liberation Sans");
     QFont::insertSubstitution("Courier New", "Liberation Mono");
     QFont::insertSubstitution("Calibri", "Carlito");
-    QFont::insertSubstitution("Aptos", "Carlito");
+    // Aptos (phông mặc định mới của Word) rộng gần bằng Arial chứ không hẹp như Calibri
+    for (const char *aptos : {"Aptos", "Aptos Display"}) QFont::insertSubstitution(aptos, "Liberation Sans");
     QFont::insertSubstitution("Cambria", "Caladea");
     QFont::insertSubstitution("Consolas", "DejaVu Sans Mono");
     QFont::insertSubstitution("Cambria Math", "DejaVu Serif");

@@ -159,7 +159,7 @@ QString MainWindow::addChart(const QByteArray &xml, const QString &source, const
     ChartData data;
     readChartData(xml, data);
     d.charts.insert(key, {xml, chartWorkbook(data), source});
-    QByteArray theme = d.pkg ? d.pkg->value("word/theme/theme1.xml") : QByteArray();
+    QByteArray theme = d.pkg ? themeOf(*d.pkg) : QByteArray();
     QImage img = renderChart(xml, theme, sizePt);
     if (img.isNull()) {
         img = QImage(400, 240, QImage::Format_RGB32);

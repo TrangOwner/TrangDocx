@@ -34,12 +34,15 @@ struct PageGeo {  // khổ và lề của từng trang (point)
     double textW() const { return w - left - right; }
     int sec = 0;
     bool first = false;  // trang đầu của phân đoạn
+    bool fixedTop = false, fixedBottom = false;
 };
 struct NoteBox {  // một cước chú đặt ở chân trang
     int page, id;
     std::shared_ptr<QTextLayout> text;
     double y, h;
     int from = 0, to = -1;  // cước chú dài chia nhiều trang: chỉ vẽ các dòng [from, to)
+    double x = 0;           // lệch ngang so với lề trái: cước chú nằm dưới cột của nó
+    int col = -1;           // cột chứa cước chú khi văn bản chia cột (-1: trải cả bề ngang)
 };
 struct Deco {  // ảnh, ô bảng, ngắt trang, nền đoạn
     int page, b, c;
@@ -55,6 +58,7 @@ public:
     Doc doc;
     Pos cur, anc;
     double zoom = 1.0;
+    int wheelRest = 0;  // phần lăn chuột chưa đủ một nấc (bàn di chuột)
     bool showMarks = false, modified = false, showGrid = false, readOnly = false, ruler = false;
     int markup = 0;    // 0 mọi đánh dấu, 1 đơn giản, 2 không đánh dấu, 3 bản gốc
     int viewMode = 0;  // 0 bố cục trang in, 1 trang web, 2 bản nháp
@@ -174,6 +178,7 @@ public:
     void ensureVisible();
 
 signals:
+    void zoomRequested(int percent);
     void stateChanged();
     void headerFooterRequested();
     void released();
@@ -196,6 +201,7 @@ protected:
     void contextMenuEvent(QContextMenuEvent *) override;
     void inputMethodEvent(QInputMethodEvent *) override;
     bool event(QEvent *) override;
+    void wheelEvent(QWheelEvent *) override;
 
 private:
     struct Snap { QVector<Block> blocks; QString header, footer; int pageNum; bool diffFirst; Pos cur, anc; PageSetup page; Theme theme; QVector<CharFmt> formats; QVector<Comment> comments; QMap<int, QString> notes, noteRaw; QString finalPgNum, finalType; QVector<ParaFmt> cellParas; };
@@ -218,6 +224,7 @@ private:
     double grid = 0, gridChar = 0;  // lưới của phân đoạn đang dàn (đơn vị dàn trang), 0: không có
     QVector<QPair<int, QLineF>> columnRules;               // đường kẻ giữa cột
     QSet<int> blankPages;                                  // trang trắng chèn do ngắt phân đoạn trang chẵn/lẻ
+    QHash<int, int> sectStart;                             // phân đoạn -> trang nó bắt đầu
     struct HeadRef { int page; QString style, text, named, number; };
     QVector<HeadRef> headings;                             // cho trường STYLEREF
     PageGeo geo(int page) const { return geos.isEmpty() ? PageGeo() : geos[qBound(0, page, int(geos.size()) - 1)]; }
@@ -252,7 +259,7 @@ private:
     bool step(Pos &p, int dir) const;
     void forParas(std::function<void(const Pos &, Para &, int, int)> fn);
     // fit(dòng, cao, x, rộng): chọn chỗ cho dòng khi phải tránh hình
-    Laid *lay(Para &p, double width, const std::function<void(int, double, double &, double &)> &fit = {});
+    Laid *lay(Para &p, double width, const std::function<void(int, double, double &, double &, bool &)> &fit = {});
     double scale() const { return zoom * 96.0 / 72.0 / K; }
     QPointF pageOrigin(int page) const;
     Pos hit(const QPointF &viewPos, bool *onBox = nullptr);
@@ -266,7 +273,7 @@ private:
     void trackDelete(Pos a, Pos z);
     bool deletedAt(const Para &p, int i) const;
     int resolveRange(Para &p, int from, int to, bool accept);
-    struct Excl { int page; QRectF r; bool both; };
+    struct Excl { int page; QRectF r; bool both; bool split = false; };  // split: chữ chảy cả hai bên
     QHash<int, double> anchorY;  // khối nổi -> toạ độ neo (đơn vị dàn trang)
     int drag = 0;                // 0 không, 1 di chuyển, 2 đổi cỡ
     bool dragged = false;

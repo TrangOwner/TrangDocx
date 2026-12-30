@@ -2,8 +2,8 @@
 [Setup]
 AppId={{7C1E2B52-9D3A-4E0B-9C55-5A0D7E3B4F21}
 AppName=TrangDocx
-AppVersion=0.9.3
-AppVerName=TrangDocx 0.9.3 (experimental)
+AppVersion=0.9.4
+AppVerName=TrangDocx 0.9.4 (experimental)
 AppPublisher=TrangOwner
 DefaultDirName={autopf}\TrangDocx
 DefaultGroupName=TrangDocx
@@ -13,7 +13,7 @@ ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 MinVersion=10.0
 OutputDir=setup
-OutputBaseFilename=TrangDocx-0.9.3-Setup
+OutputBaseFilename=TrangDocx-0.9.4-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

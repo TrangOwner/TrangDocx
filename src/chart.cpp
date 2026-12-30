@@ -1,4 +1,7 @@
 // Trình vẽ biểu đồ OOXML tối giản. Chỉ đọc bộ nhớ đệm số liệu (strCache/numCache) nên không cần tệp Excel nhúng.
+#include <QDate>
+#include <QLocale>
+#include <QRegularExpression>
 #include "chart.h"
 #include <QPainter>
 #include <QPainterPath>
@@ -47,7 +50,12 @@ struct Palette {
         QDomElement f = kid(spPr, "a:solidFill");
         if (f.isNull()) {
             const QDomElement g = kid(spPr, "a:gradFill");
-            if (!g.isNull()) f = kid(kid(g, "a:gsLst"), "a:gs");
+            // chuyển màu tô một màu: lấy điểm dừng gần giữa nhất làm đại diện
+            if (!g.isNull()) {
+                int near = 1000000;
+                for (auto s = kid(kid(g, "a:gsLst"), "a:gs"); !s.isNull(); s = s.nextSiblingElement("a:gs"))
+                    if (const int far = qAbs(s.attribute("pos").toInt() - 50000); far < near) { near = far; f = s; }
+            }
         }
         if (f.isNull()) return {};
         const QDomElement c = f.firstChildElement();
@@ -63,15 +71,20 @@ struct Palette {
             color = QColor::fromRgbF(qBound(0.0, c.attribute("r").toInt() / 100000.0, 1.0), qBound(0.0, c.attribute("g").toInt() / 100000.0, 1.0),
                                      qBound(0.0, c.attribute("b").toInt() / 100000.0, 1.0));
         if (!color.isValid()) return {};
-        // shade trộn về đen, tint trộn về trắng
+        // shade trộn về đen, tint trộn về trắng; Office tính trên ánh sáng tuyến tính (đã bỏ gamma sRGB)
         const QDomElement shade = kid(c, "a:shade"), tint = kid(c, "a:tint");
-        if (!shade.isNull()) {
-            const double k = qBound(0.0, shade.attribute("val").toInt() / 100000.0, 1.0);
-            color = QColor::fromRgbF(color.redF() * k, color.greenF() * k, color.blueF() * k);
+        if (!shade.isNull() || !tint.isNull()) {
+            auto linear = [](double v) { return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); };
+            auto srgb = [](double v) { return v <= 0.0031308 ? v * 12.92 : 1.055 * std::pow(v, 1 / 2.4) - 0.055; };
+            const double ks = shade.isNull() ? 1 : qBound(0.0, shade.attribute("val").toInt() / 100000.0, 1.0);
+            const double kt = tint.isNull() ? 1 : qBound(0.0, tint.attribute("val").toInt() / 100000.0, 1.0);
+            auto mix = [&](double v) { return float(qBound(0.0, srgb(1 - (1 - linear(v) * ks) * kt), 1.0)); };
+            color = QColor::fromRgbF(mix(color.redF()), mix(color.greenF()), mix(color.blueF()));
         }
-        if (!tint.isNull()) {
-            const double k = qBound(0.0, tint.attribute("val").toInt() / 100000.0, 1.0);
-            color = QColor::fromRgbF(1 - (1 - color.redF()) * k, 1 - (1 - color.greenF()) * k, 1 - (1 - color.blueF()) * k);
+        if (const QDomElement sat = kid(c, "a:satMod"); !sat.isNull()) {
+            float h, s, l;
+            color.getHslF(&h, &s, &l);
+            color.setHslF(h < 0 ? 0 : h, qBound(0.0f, float(s * sat.attribute("val").toInt() / 100000.0), 1.0f), l);
         }
         const QDomElement mod = kid(c, "a:lumMod"), off = kid(c, "a:lumOff");
         if (!mod.isNull() || !off.isNull()) {
@@ -143,11 +156,13 @@ struct Series {
     QColor color, line;
     QHash<int, QColor> points;
     bool showValue = false, showPercent = false, showName = false, marker = true, noLine = false, noFill = false;
+    QHash<int, QString> typed;
     int group = 0;  // nhóm biểu đồ (cột + đường)
 };
 struct Group {
     QString kind;  // bar line area pie doughnut scatter radar
     bool horizontal = false, stacked = false, percent = false, vary = false, secondary = false;
+    QStringList axes;  // c:axId của nhóm: khác nhóm đầu thì dùng trục giá trị phụ
     double gap = 150, overlap = 0, hole = 50, first = 0;
 };
 
@@ -331,6 +346,7 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
         else if (tag == "c:scatterChart" || tag == "c:bubbleChart") gr.kind = "scatter";
         else if (tag == "c:radarChart") gr.kind = "radar";
         else continue;
+        for (auto a = kid(g, "c:axId"); !a.isNull(); a = a.nextSiblingElement("c:axId")) gr.axes << a.attribute("val");
         gr.horizontal = valOf(g, "c:barDir") == "bar";
         const QString grouping = valOf(g, "c:grouping");
         gr.percent = grouping == "percentStacked";
@@ -351,7 +367,19 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
             QString fmt;
             const auto ys = cache(kid(s, xy ? "c:yVal" : "c:val"), &fmt);
             if (valueFormat.isEmpty() || valueFormat == "General") valueFormat = fmt;
-            const auto cs = cache(kid(s, xy ? "c:xVal" : "c:cat"));
+            QString catFmt;
+            auto cs = cache(kid(s, xy ? "c:xVal" : "c:cat"), &catFmt);
+            // trục ngày: số thứ tự ngày của Excel đổi ra ngày tháng theo mã định dạng
+            if (!xy && (catFmt.contains('y', Qt::CaseInsensitive) || catFmt.contains('d', Qt::CaseInsensitive))) {
+                QString f = catFmt.section(';', 0, 0);
+                f.remove(QRegularExpression("\\[[^\\]]*\\]")).remove('\\').remove('"');
+                f.replace('Y', 'y').replace('D', 'd').replace('m', 'M');
+                for (QString &c : cs) {
+                    bool ok = false;
+                    const double v = c.toDouble(&ok);
+                    if (ok && v > 0 && v < 2958466) c = QLocale::c().toString(QDate(1899, 12, 30).addDays(qint64(v)), f);
+                }
+            }
             if (cs.size() > cats.size()) cats = cs;
             for (int i = 0; i < ys.size(); i++) {
                 bool ok = false;
@@ -386,6 +414,8 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
                 se.showPercent = flag(lbl, "c:showPercent");
                 se.showName = flag(lbl, "c:showCatName");
             }
+            for (QDomElement one = kid(own, "c:dLbl"); !one.isNull(); one = one.nextSiblingElement("c:dLbl"))  // nhãn tự gõ của từng điểm
+                if (const QString typed = richText(kid(one, "c:tx")); !typed.isEmpty()) se.typed[valOf(one, "c:idx").toInt()] = typed;
             series << se;
         }
         groups << gr;
@@ -427,16 +457,39 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
         g.setFont(f);
         return f;
     };
-    const QColor ink(89, 89, 89);
+    // biểu đồ kiểu cũ không khai định dạng chữ nào (c:txPr): Word vẽ chữ đen; kiểu mới ghi xám
+    const QColor ink = xml.contains("<c:txPr>") ? QColor(89, 89, 89) : QColor(Qt::black);
     auto textW = [&](const QString &s) { return QFontMetricsF(g.font()).horizontalAdvance(s); };
     auto label = [&](const QString &s, const QRectF &r, int align, const QColor &c) {
         g.setPen(c);
         g.drawText(r, align | Qt::TextDontClip, s);
     };
 
+    // cỡ chữ ghi trong tệp: của riêng phần tử, rồi của cả biểu đồ, cuối cùng mới đến mặc định
+    const QDomElement chartSpace = chart.parentNode().toElement();
+    auto ownSize = [](const QDomElement &el) {
+        for (const char *tag : {"c:txPr", "c:tx"}) {
+            const QDomElement t = kid(el, tag);
+            if (t.isNull()) continue;
+            for (const char *name : {"a:rPr", "a:defRPr"}) {
+                const auto found = t.elementsByTagName(name);
+                for (int i = 0; i < found.size(); i++)
+                    if (const double sz = found.at(i).toElement().attribute("sz").toDouble(); sz >= 100) return qMin(sz / 100, 72.0);
+            }
+        }
+        return 0.0;
+    };
+    const double chartSize = ownSize(chartSpace);
+    auto sizeOf = [&](const QDomElement &el, double fallback) {
+        const double own = ownSize(el);
+        return own > 0 ? own : chartSize > 0 ? chartSize : fallback;
+    };
+
     const double border = 0.75;
-    g.setPen(QPen(QColor(217, 217, 217), border));
-    g.drawRect(QRectF(border / 2, border / 2, w - border, h - border));
+    if (kid(kid(kid(chartSpace, "c:spPr"), "a:ln"), "a:noFill").isNull()) {
+        g.setPen(QPen(QColor(217, 217, 217), border));
+        g.drawRect(QRectF(border / 2, border / 2, w - border, h - border));
+    }
     QRectF area(8, 8, w - 16, h - 16);
 
     // tiêu đề
@@ -451,10 +504,26 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
     } else if (!flag(chart, "c:autoTitleDeleted") && series.size() == 1 && !series[0].name.isEmpty())
         title = series[0].name;
     if (!title.isEmpty()) {
-        setFont(14);
-        const int lines = title.count('\n') + 1;
-        label(title, QRectF(area.x(), area.y(), area.width(), 18 * lines), Qt::AlignHCenter | Qt::AlignTop, ink);
-        area.setTop(area.top() + 18 * lines + 4);
+        const double ts = ownSize(t) > 0 ? ownSize(t) : chartSize > 0 ? chartSize * 1.2 : 14;
+        // chữ đậm, màu ghi ngay trên tiêu đề
+        QColor titleInk = ink;
+        bool heavy = false;
+        const QDomNodeList runs = t.elementsByTagName("a:rPr");
+        if (!runs.isEmpty()) {
+            const QDomElement rp = runs.at(0).toElement();
+            heavy = rp.attribute("b") == "1";
+            const QString hex = kid(kid(rp, "a:solidFill"), "a:srgbClr").attribute("val");
+            if (hex.size() == 6 && QColor::isValidColorName("#" + hex)) titleInk = QColor("#" + hex);
+        }
+        setFont(ts, heavy);
+        // tiêu đề dài hơn khung thì xuống dòng ở khoảng 4/5 bề ngang như Word
+        const double wrapAt = area.width() * 0.82;
+        int lines = 0;
+        for (const QString &part : title.split('\n')) lines += textW(part) > area.width() * 0.95 ? qMin(4, int(std::ceil(textW(part) / wrapAt))) : 1;
+        const bool wrap = lines > title.count('\n') + 1;
+        label(title, QRectF(area.x() + (wrap ? (area.width() - wrapAt) / 2 : 0), area.y(), wrap ? wrapAt : area.width(), ts * 1.3 * lines),
+              Qt::AlignHCenter | Qt::AlignTop | (wrap ? Qt::TextWordWrap : 0), titleInk);
+        area.setTop(area.top() + ts * 1.3 * lines + 4);
     }
 
     // chú giải
@@ -471,21 +540,29 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
                 items.append({series[i].name.isEmpty() ? QString("Series%1").arg(i + 1) : series[i].name, series[i].color});
                 isLine << (kind == "line" || kind == "radar");
             }
-        setFont(9);
-        const QString pos = valOf(legend, "c:legendPos", "r");
+        const double ls = sizeOf(legend, 9), lh = qMax(14.0, ls * 1.55);
+        setFont(ls);
+        QString pos = valOf(legend, "c:legendPos", "r");
+        // chú giải được kéo tay thành dải ngang: đặt theo chỗ đã kéo, không theo legendPos
+        const QDomElement manual = kid(kid(legend, "c:layout"), "c:manualLayout");
+        if (!manual.isNull() && valOf(manual, "c:w", "0").toDouble() > 0.6) {
+            const double at = valOf(manual, "c:y", "0.5").toDouble();
+            if (at > 0.6) pos = "b";
+            else if (at < 0.25) pos = "t";
+        }
         auto key = [&](int i, double x, double y) {
             if (isLine[i]) { g.setPen(QPen(items[i].second, 2.2)); g.drawLine(QPointF(x, y), QPointF(x + 14, y)); }
             else g.fillRect(QRectF(x + 4, y - 3, 6, 6), items[i].second);
-            label(items[i].first, QRectF(x + 18, y - 8, textW(items[i].first) + 4, 16), Qt::AlignLeft | Qt::AlignVCenter, ink);
+            label(items[i].first, QRectF(x + 18, y - lh / 2 - 1, textW(items[i].first) + 4, lh + 2), Qt::AlignLeft | Qt::AlignVCenter, ink);
         };
         if (pos == "r" || pos == "l" || pos == "tr") {
             double wide = 0;
             for (const auto &it : std::as_const(items)) wide = qMax(wide, textW(it.first));
             wide = qMin(wide + 24, area.width() * 0.4);
-            const int n = qMin(int(items.size()), int(area.height() / 14));
-            double y = area.center().y() - n * 14 / 2.0 + 7;
+            const int n = qMin(int(items.size()), int(area.height() / lh));
+            double y = area.center().y() - n * lh / 2.0 + lh / 2;
             const double x = pos == "l" ? area.left() : area.right() - wide;
-            for (int i = 0; i < n; i++, y += 14) key(i, x, y);
+            for (int i = 0; i < n; i++, y += lh) key(i, x, y);
             if (pos == "l") area.setLeft(area.left() + wide + 6);
             else area.setRight(area.right() - wide - 6);
         } else {
@@ -498,14 +575,14 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
                 rows.last() << i;
                 used += iw;
             }
-            const double tall = rows.size() * 14;
-            double y = pos == "t" ? area.top() + 7 : area.bottom() - tall + 7;
+            const double tall = rows.size() * lh;
+            double y = pos == "t" ? area.top() + lh / 2 : area.bottom() - tall + lh / 2;
             for (const auto &row : std::as_const(rows)) {
                 double total = 0;
                 for (int i : row) total += textW(items[i].first) + 26;
                 double x = area.center().x() - total / 2;
                 for (int i : row) { key(i, x, y); x += textW(items[i].first) + 26; }
-                y += 14;
+                y += lh;
             }
             if (pos == "t") area.setTop(area.top() + tall + 4);
             else area.setBottom(area.bottom() - tall - 4);
@@ -550,6 +627,7 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
                 if (s.showName) parts << cats.value(i);
                 if (s.showValue) parts << formatNumber(s.y[i], valueFormat);
                 if (s.showPercent) parts << QString::number(qRound(frac * 100)) + "%";
+                if (s.typed.contains(i)) parts = QStringList{s.typed.value(i)};
                 if (parts.isEmpty() || frac < 0.02) continue;
                 setFont(9);
                 const double at = r0 > 0 ? (r0 + r1) / 2 : r1 * 0.68;
@@ -566,7 +644,23 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
     const bool percent = groups[0].percent;
     double lo = 0, hi = 0, xlo = 0, xhi = 0;
     bool first = true;
+    // nhóm vẽ theo trục giá trị phụ (bên phải): biểu đồ cột + đường tỷ lệ
+    bool dual = false;
+    for (Group &gr : groups) {
+        gr.secondary = !xyPlot && !horizontal && !gr.axes.isEmpty() && !groups[0].axes.isEmpty();
+        for (const QString &a : std::as_const(gr.axes)) gr.secondary = gr.secondary && !groups[0].axes.contains(a);
+        dual = dual || gr.secondary;
+    }
+    auto axisOf = [&](bool secondary) {
+        for (const Group &gr : std::as_const(groups)) {
+            if (gr.secondary != secondary) continue;
+            for (auto a = kid(plot, "c:valAx"); !a.isNull(); a = a.nextSiblingElement("c:valAx"))
+                if (gr.axes.contains(valOf(a, "c:axId"))) return a;
+        }
+        return QDomElement();
+    };
     for (int gi = 0; gi < groups.size(); gi++) {
+        if (groups[gi].secondary) continue;
         QVector<double> up(points, 0), down(points, 0);
         for (const Series &s : std::as_const(series)) {
             if (s.group != gi) continue;
@@ -585,11 +679,17 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
             }
         }
     }
+    const QString dataFormat = valueFormat;  // nhãn số liệu giữ định dạng của dữ liệu, trục mới dùng phần trăm
     if (percent) { lo = 0; hi = 1; valueFormat = "0%"; }
-    if (!xyPlot) lo = qMin(lo, 0.0), hi = qMax(hi, 0.0);
+    // Excel/Word: các giá trị dương sát nhau (nhỏ nhất hơn 5/6 lớn nhất) thì trục không bắt đầu từ 0
+    bool anyStack = false;
+    for (const Group &gr : std::as_const(groups)) anyStack = anyStack || gr.stacked;
+    if (!dual && !xyPlot && !percent && !anyStack && lo > 0 && hi > lo && lo > hi * 5 / 6) lo = lo - (hi - lo) / 2;
+    else if (!xyPlot) lo = qMin(lo, 0.0), hi = qMax(hi, 0.0);
     else if (lo > 0 && lo < (hi - lo)) lo = 0;
     if (hi <= lo) hi = lo + 1;
-    const QDomElement valAx = xyPlot ? plot.firstChildElement("c:valAx").nextSiblingElement("c:valAx") : kid(plot, "c:valAx");
+    const QDomElement valAx = xyPlot ? plot.firstChildElement("c:valAx").nextSiblingElement("c:valAx")
+                              : dual && !axisOf(false).isNull() ? axisOf(false) : kid(plot, "c:valAx");
     const QDomElement catAx = xyPlot ? kid(plot, "c:valAx") : !kid(plot, "c:catAx").isNull() ? kid(plot, "c:catAx") : kid(plot, "c:dateAx");
     const QDomElement scaling = kid(valAx, "c:scaling");
     double major = valOf(valAx, "c:majorUnit", "0").toDouble();
@@ -597,15 +697,15 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
     if (fixedLo) lo = valOf(scaling, "c:min").toDouble();
     if (fixedHi) hi = valOf(scaling, "c:max").toDouble();
     if (!(hi > lo) || !std::isfinite(hi - lo)) hi = lo + 1;
-    if (!(major > 0) || (hi - lo) / major > 100) major = niceStep((hi - lo) * (percent ? 1.0 : 1.05), qBound(3, int((horizontal ? area.width() : area.height()) / 32), 8));
+    if (!(major > 0) || (hi - lo) / major > 100) major = niceStep((hi - lo) * (percent ? 1.0 : 1.05), qBound(3, int((horizontal ? area.width() : area.height()) / (horizontal ? 36 : 18)), 10));
     if (!fixedLo) lo = std::floor(lo / major + 1e-9) * major;
-    if (!fixedHi) hi = percent ? 1 : std::ceil((hi + (hi - lo) * 0.01) / major - 1e-9) * major;
+    if (!fixedHi) hi = percent ? 1 : std::ceil((hi + (hi - lo) * 0.05) / major - 1e-9) * major;
     if (!(hi > lo)) hi = lo + major;
 
     const QString axisFormat = kid(valAx, "c:numFmt").attribute("formatCode", valueFormat);
     const bool showVal = !flag(valAx, "c:delete"), showCat = !flag(catAx, "c:delete");
     const QString valTitle = richText(kid(kid(valAx, "c:title"), "c:tx")), catTitle = richText(kid(kid(catAx, "c:title"), "c:tx"));
-    setFont(10);
+    setFont(sizeOf(kid(valAx, "c:title"), 10));
     if (!valTitle.isEmpty()) {
         if (horizontal) {
             label(valTitle, QRectF(area.left(), area.bottom() - 14, area.width(), 14), Qt::AlignCenter, ink);
@@ -632,19 +732,90 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
             area.setBottom(area.bottom() - 17);
         }
     }
-    setFont(9);
+    const double vs = sizeOf(valAx, 9), cs = sizeOf(catAx, 9), vh = qMax(12.0, vs * 1.35), ch = qMax(12.0, cs * 1.35);
+    setFont(vs);
     double valW = 0;
     QStringList ticks;
     for (double v = lo; v <= hi + major * 0.001 && ticks.size() < 120; v += major) {
         ticks << formatNumber(qAbs(v) < major * 1e-6 ? 0 : v, axisFormat);
         valW = qMax(valW, textW(ticks.last()));
     }
+    // trục phụ: thang đo riêng
+    double lo2 = 0, hi2 = 0, major2 = 0, valW2 = 0;
+    QStringList ticks2;
+    const QDomElement valAx2 = dual ? axisOf(true) : QDomElement();
+    if (dual) {
+        bool begun = false;
+        for (int gi = 0; gi < groups.size(); gi++) {
+            if (!groups[gi].secondary) continue;
+            QVector<double> up(points, 0), down(points, 0);
+            for (const Series &s : std::as_const(series)) {
+                if (s.group != gi) continue;
+                for (int i = 0; i < s.y.size(); i++) {
+                    if (!s.has[i]) continue;
+                    double v = s.y[i];
+                    if (groups[gi].stacked) {
+                        double &acc = v >= 0 ? up[i] : down[i];
+                        acc += v;
+                        v = acc;
+                    }
+                    lo2 = begun ? qMin(lo2, v) : v;
+                    hi2 = begun ? qMax(hi2, v) : v;
+                    begun = true;
+                }
+            }
+        }
+        lo2 = qMin(lo2, 0.0);
+        hi2 = qMax(hi2, 0.0);
+        const QDomElement scale2 = kid(valAx2, "c:scaling");
+        const bool fLo = !kid(scale2, "c:min").isNull(), fHi = !kid(scale2, "c:max").isNull();
+        if (fLo) lo2 = valOf(scale2, "c:min").toDouble();
+        if (fHi) hi2 = valOf(scale2, "c:max").toDouble();
+        if (!(hi2 > lo2) || !std::isfinite(hi2 - lo2)) hi2 = lo2 + 1;
+        major2 = valOf(valAx2, "c:majorUnit", "0").toDouble();
+        if (!(major2 > 0) || (hi2 - lo2) / major2 > 100) major2 = niceStep((hi2 - lo2) * 1.05, qBound(3, int(area.height() / 18), 10));
+        if (!fLo) lo2 = std::floor(lo2 / major2 + 1e-9) * major2;
+        if (!fHi) hi2 = std::ceil((hi2 + (hi2 - lo2) * 0.05) / major2 - 1e-9) * major2;
+        if (!(hi2 > lo2)) hi2 = lo2 + major2;
+        const QString format2 = kid(valAx2, "c:numFmt").attribute("formatCode", "General");
+        if (!flag(valAx2, "c:delete")) {
+            setFont(sizeOf(valAx2, 9));
+            for (double v = lo2; v <= hi2 + major2 * 0.001 && ticks2.size() < 120; v += major2) {
+                ticks2 << formatNumber(qAbs(v) < major2 * 1e-6 ? 0 : v, format2);
+                valW2 = qMax(valW2, textW(ticks2.last()));
+            }
+        }
+        if (const QString title2 = richText(kid(kid(valAx2, "c:title"), "c:tx")); !title2.isEmpty()) {
+            setFont(sizeOf(kid(valAx2, "c:title"), 10));
+            g.save();
+            g.translate(area.right() - 7, area.center().y());
+            g.rotate(-90);
+            label(title2, QRectF(-area.height() / 2, -8, area.height(), 16), Qt::AlignCenter, ink);
+            g.restore();
+            area.setRight(area.right() - 18);
+        }
+    }
+
+    setFont(cs);
     double catW = 0;
     for (const QString &c : std::as_const(cats)) catW = qMax(catW, textW(c));
     const bool slanted = !horizontal && !xyPlot && catW > area.width() / points - 2;
     QRectF box = area.adjusted(showVal && !horizontal ? valW + 6 : 2, 4, -6, 0);
-    if (horizontal) box = area.adjusted(showCat ? qMin(catW + 8, area.width() * 0.4) : 2, 4, -10, showVal ? -16 : 0);
-    else box.setBottom(box.bottom() - (!showCat ? 0 : slanted ? qMin(catW * 0.72 + 8, area.height() * 0.35) : 16));
+    if (horizontal) box = area.adjusted(showCat ? qMin(catW + 8, area.width() * 0.4) : 2, 4, -10, showVal ? -(vh + 4) : 0);
+    else box.setBottom(box.bottom() - (!showCat ? 0 : slanted ? qMin(catW * 0.72 + 8, area.height() * 0.35) : ch + 4));
+    // bảng số liệu dưới biểu đồ (c:dTable): hàng đầu là phân loại, mỗi chuỗi một hàng, cột thẳng với nhóm cột
+    const QDomElement dTable = kid(plot, "c:dTable");
+    const bool tabled = !dTable.isNull() && !horizontal && !xyPlot && points <= 60 && series.size() <= 24;
+    const double rh = qMax(11.0, sizeOf(dTable, 9) * 1.4);
+    double nameW = 0;
+    if (tabled) {
+        setFont(sizeOf(dTable, 9));
+        for (int i = 0; i < series.size(); i++)
+            nameW = qMax(nameW, textW(series[i].name.isEmpty() ? QString("Series%1").arg(i + 1) : series[i].name) + 18);
+        nameW = qMin(nameW, area.width() * 0.4);
+        box = area.adjusted(qMax(showVal ? valW + 6 : 2, nameW), 4, -6, -rh * (series.size() + 1) - 2);
+    }
+    if (!ticks2.isEmpty()) box.setRight(box.right() - valW2 - 2);
     if (box.width() < 10 || box.height() < 10) return img;
 
     auto along = [&](double v) {  // toạ độ theo trục giá trị
@@ -652,6 +823,7 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
         return horizontal ? box.left() + f * box.width() : box.bottom() - f * box.height();
     };
     const bool grid = !kid(valAx, "c:majorGridlines").isNull();
+    setFont(vs);
     for (int k = 0; k < ticks.size(); k++) {
         const double at = along(lo + k * major);
         if (grid) {
@@ -660,8 +832,15 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
             else g.drawLine(QPointF(box.left(), at), QPointF(box.right(), at));
         }
         if (!showVal) continue;
-        if (horizontal) label(ticks[k], QRectF(at - 30, box.bottom() + 3, 60, 12), Qt::AlignHCenter | Qt::AlignTop, ink);
-        else label(ticks[k], QRectF(box.left() - valW - 6, at - 7, valW + 1, 14), Qt::AlignRight | Qt::AlignVCenter, ink);
+        if (horizontal) label(ticks[k], QRectF(at - 40, box.bottom() + 3, 80, vh), Qt::AlignHCenter | Qt::AlignTop, ink);
+        else label(ticks[k], QRectF(box.left() - valW - 6, at - vh / 2 - 1, valW + 1, vh + 2), Qt::AlignRight | Qt::AlignVCenter, ink);
+    }
+    if (!ticks2.isEmpty()) {
+        setFont(sizeOf(valAx2, 9));
+        for (int k = 0; k < ticks2.size(); k++) {
+            const double at = box.bottom() - (k * major2) / (hi2 - lo2) * box.height();
+            label(ticks2[k], QRectF(box.right() + 6, at - vh / 2 - 1, valW2 + 2, vh + 2), Qt::AlignLeft | Qt::AlignVCenter, ink);
+        }
     }
     const double zero = along(qBound(lo, 0.0, hi));
     g.setPen(QPen(QColor(191, 191, 191), 0.9));
@@ -672,6 +851,7 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
     auto centre = [&](int i) {  // tâm của nhóm thứ i trên trục phân loại (thanh ngang: xếp từ dưới lên)
         return horizontal ? box.bottom() - (i + 0.5) * step : box.left() + (i + 0.5) * step;
     };
+    setFont(cs);
     if (xyPlot) {
         if (!(xhi > xlo)) xhi = xlo + 1;
         const double xstep = niceStep(xhi - xlo, qBound(3, int(box.width() / 50), 10));
@@ -680,19 +860,48 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
         xhi = std::ceil(xhi / xstep + 1e-9) * xstep;
         int n = 0;
         for (double v = xlo; v <= xhi + xstep * 0.001 && n < 100; v += xstep, n++)
-            if (showCat) label(QString::number(v, 'g', 6), QRectF(box.left() + (v - xlo) / (xhi - xlo) * box.width() - 30, box.bottom() + 3, 60, 12),
+            if (showCat) label(QString::number(v, 'g', 6), QRectF(box.left() + (v - xlo) / (xhi - xlo) * box.width() - 40, box.bottom() + 3, 80, ch),
                                Qt::AlignHCenter | Qt::AlignTop, ink);
-    } else if (showCat) {
-        const int skip = slanted ? qMax(1, int(std::ceil(11 / qMax(1.0, step)))) : horizontal ? qMax(1, int(std::ceil(11 / qMax(1.0, step)))) : 1;
+    } else if (showCat && !tabled) {
+        const int skip = slanted || horizontal ? qMax(1, int(std::ceil((cs + 2) / qMax(1.0, step)))) : 1;
         for (int i = 0; i < points; i += skip) {
-            if (horizontal) label(cats[i], QRectF(area.left(), centre(i) - 8, box.left() - area.left() - 5, 16), Qt::AlignRight | Qt::AlignVCenter, ink);
+            if (horizontal) label(cats[i], QRectF(area.left(), centre(i) - ch / 2 - 1, box.left() - area.left() - 5, ch + 2), Qt::AlignRight | Qt::AlignVCenter, ink);
             else if (slanted) {
                 g.save();
                 g.translate(centre(i), box.bottom() + 6);
                 g.rotate(-45);
-                label(cats[i], QRectF(-160, -6, 160, 12), Qt::AlignRight | Qt::AlignVCenter, ink);
+                label(cats[i], QRectF(-200, -ch / 2, 200, ch), Qt::AlignRight | Qt::AlignVCenter, ink);
                 g.restore();
-            } else label(cats[i], QRectF(centre(i) - step / 2, box.bottom() + 3, step, 12), Qt::AlignHCenter | Qt::AlignTop, ink);
+            } else label(cats[i], QRectF(centre(i) - step / 2, box.bottom() + 3, step, ch), Qt::AlignHCenter | Qt::AlignTop, ink);
+        }
+    }
+
+    if (tabled) {
+        setFont(sizeOf(dTable, 9));
+        const double top = box.bottom(), left = box.left() - nameW, right = box.right(), bottom = top + rh * (series.size() + 1);
+        const bool across = flag(dTable, "c:showHorzBorder"), down = flag(dTable, "c:showVertBorder"),
+                   outline = flag(dTable, "c:showOutline");
+        for (int i = 0; i < points; i++)
+            label(cats[i], QRectF(centre(i) - step / 2, top, step, rh), Qt::AlignCenter, ink);
+        for (int k = 0; k < series.size(); k++) {
+            const Series &se = series[k];
+            const double y = top + rh * (k + 1);
+            if (flag(dTable, "c:showKeys")) g.fillRect(QRectF(left + 4, y + rh / 2 - 3, 6, 6), se.color);
+            label(se.name.isEmpty() ? QString("Series%1").arg(k + 1) : se.name, QRectF(left + 13, y, nameW - 14, rh), Qt::AlignLeft | Qt::AlignVCenter, ink);
+            for (int i = 0; i < qMin(points, int(se.y.size())); i++)
+                if (se.has[i]) label(formatNumber(se.y[i], dataFormat), QRectF(centre(i) - step / 2, y, step, rh), Qt::AlignCenter, ink);
+        }
+        g.setPen(QPen(QColor(191, 191, 191), 0.75));
+        g.setBrush(Qt::NoBrush);
+        if (across)
+            for (int k = 1; k <= series.size(); k++) g.drawLine(QPointF(left, top + rh * k), QPointF(right, top + rh * k));
+        if (down)
+            for (int i = 1; i < points; i++) g.drawLine(QPointF(box.left() + i * step, top), QPointF(box.left() + i * step, bottom));
+        if (outline) {  // ô góc trên trái để trống như Excel
+            g.drawLine(QPointF(left, top + rh), QPointF(left, bottom));
+            g.drawLine(QPointF(left, bottom), QPointF(right, bottom));
+            g.drawLine(QPointF(right, bottom), QPointF(right, top));
+            g.drawLine(QPointF(box.left(), top), QPointF(box.left(), bottom));
         }
     }
 
@@ -706,6 +915,8 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
             for (int s : std::as_const(mine))
                 for (int i = 0; i < series[s].y.size(); i++) sum[i] += qAbs(series[s].y[i]);
         QVector<double> up(points, 0), down(points, 0);
+        const double keepLo = lo, keepHi = hi;
+        if (gr.secondary) { lo = lo2; hi = hi2; }
         auto stack = [&](const Series &s, int i, double *base) {
             double v = i < s.y.size() ? s.y[i] : 0;
             if (gr.percent) v = sum[i] > 0 ? v / sum[i] : 0;
@@ -741,7 +952,7 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
                     if (s.line.isValid() && !s.noLine) { g.setPen(QPen(s.line, 0.75)); g.setBrush(Qt::NoBrush); g.drawRect(r); }
                     if (s.showValue || s.showPercent) {
                         setFont(9);
-                        const QString txt = formatNumber(i < s.y.size() ? s.y[i] : 0, valueFormat);
+                        const QString txt = formatNumber(i < s.y.size() ? s.y[i] : 0, dataFormat);
                         if (gr.stacked) label(txt, r, Qt::AlignCenter, Qt::white);
                         else if (horizontal) label(txt, QRectF(r.right() + 2, r.center().y() - 7, 40, 14), Qt::AlignLeft | Qt::AlignVCenter, ink);
                         else label(txt, QRectF(r.center().x() - 25, r.top() - 14, 50, 13), Qt::AlignHCenter | Qt::AlignBottom, ink);
@@ -795,10 +1006,12 @@ static QImage chartImpl(const QByteArray &xml, const QByteArray &themeXml, const
                 if (se.showValue) {
                     setFont(9);
                     for (int k = 0; k < pts.size(); k++)
-                        label(formatNumber(se.y[at[k]], valueFormat), QRectF(pts[k].x() - 25, pts[k].y() - 15, 50, 12), Qt::AlignHCenter | Qt::AlignBottom, ink);
+                        label(formatNumber(se.y[at[k]], dataFormat), QRectF(pts[k].x() - 25, pts[k].y() - 15, 50, 12), Qt::AlignHCenter | Qt::AlignBottom, ink);
                 }
             }
         }
+        lo = keepLo;
+        hi = keepHi;
     }
     return img;
 }

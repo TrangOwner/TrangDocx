@@ -63,7 +63,7 @@ void MainWindow::editSmartArtDialog() {
         return;
     }
     const QSizeF points = size.hasMatch() ? QSizeF(size.captured(1).toDouble() / 12700, size.captured(2).toDouble() / 12700) : QSizeF(432, 252);
-    const QByteArray theme = d.pkg ? d.pkg->value("word/theme/theme1.xml") : QByteArray();
+    const QByteArray theme = d.pkg ? themeOf(*d.pkg) : QByteArray();
 
     QDialog dlg(this);
     dlg.setObjectName("smartDialog");

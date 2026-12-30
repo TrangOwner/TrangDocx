@@ -106,6 +106,7 @@ struct ParaFmt {
     QString bdr;          // w:pBdr gốc
     QString tabs;         // điểm dừng tab "vị trí,kiểu,dẫn;" (pt, tính từ lề cột chữ)
     bool contextual = false;  // không giãn giữa các đoạn cùng kiểu
+    int autoGap = 0;          // giãn "tự động" đọc từ tệp (kể cả từ kiểu): 1 trước, 2 sau
     bool hr = false;          // đường kẻ ngang
     bool rtl = false;         // w:bidi: đoạn viết từ phải sang trái (Ả Rập, Do Thái), lề trái/phải soi gương
     QString markRev;          // dấu đoạn được chèn/xoá khi theo dõi thay đổi
@@ -234,6 +235,7 @@ struct PageBorder {
     QRgb color = 0;
     double width = 0.5, space = 24;
     int kind = 0, display = 0;  // display: 0 mọi trang, 1 chỉ trang đầu, 2 trừ trang đầu
+    int sides = 15;  // cạnh được khai: 1 trên, 2 trái, 4 dưới, 8 phải
 };
 inline int pageBorderKind(const QString &v) {
     return v.startsWith("dash") ? 1 : v.startsWith("dot") ? 2 : v == "double" ? 3 : v.startsWith("thinThickThin") ? 3 : v.startsWith("thinThick") ? 4 : v.startsWith("thickThin") ? 5 : 0;
@@ -249,12 +251,15 @@ inline PageBorder pageBorder(const QString &xml) {
     for (auto it = side.globalMatch(all); it.hasNext();) {
         const QString tag = it.next().captured(0), v = val.match(tag).captured(1);
         if (v.isEmpty() || v == "nil" || v == "none") continue;
+        const int bit = tag.startsWith(QLatin1String("<w:top")) ? 1 : tag.startsWith(QLatin1String("<w:bottom")) ? 4 :
+                        tag.startsWith(QLatin1String("<w:left")) || tag.startsWith(QLatin1String("<w:start")) ? 2 : 8;
+        b.sides = b.on ? b.sides | bit : bit;
+        if (b.on) continue;  // kiểu viền lấy theo cạnh đầu tiên
         b.on = true;
         b.kind = pageBorderKind(v);
         if (const auto m = sz.match(tag); m.hasMatch()) b.width = qBound(0.25, m.captured(1).toDouble() / 8, 12.0);
         if (const auto m = space.match(tag); m.hasMatch()) b.space = qBound(0.0, m.captured(1).toDouble(), 100.0);
         if (const auto m = color.match(tag); m.hasMatch()) b.color = 0xff000000u | m.captured(1).toUInt(nullptr, 16);
-        break;
     }
     const QString head = all.left(all.indexOf('>'));
     b.fromPage = head.contains(QLatin1String("w:offsetFrom=\"page\""));
@@ -270,6 +275,7 @@ struct SectInfo {
     double space = 36;
     double w = 0, h = 0, left = -1, right = -1, top = -1, bottom = -1, headerDist = -1, footerDist = -1;  // point, -1: không ghi
     bool titlePg = false, sep = false;
+    bool fixedTop = false, fixedBottom = false;
     QVector<double> colW, colGap;  // cột không đều
     QHash<QString, QString> hf;    // "headerdefault", "footerfirst"... -> mã quan hệ
 };
@@ -288,6 +294,8 @@ inline SectInfo sectInfo(const QString &xml) {
     if (!pg.isEmpty()) { s.w = twips(pg, "w", 0); s.h = twips(pg, "h", 0); }
     if (!mg.isEmpty()) {
         s.left = twips(mg, "left", -1); s.right = twips(mg, "right", -1);
+        if (s.left >= 0) s.left += qBound(0.0, twips(mg, "gutter", 0), 400.0);  // lề đóng gáy cộng vào lề trái
+        s.fixedTop = twips(mg, "top", 0) < 0; s.fixedBottom = twips(mg, "bottom", 0) < 0;
         s.top = qAbs(twips(mg, "top", -1)); s.bottom = qAbs(twips(mg, "bottom", -1));
         s.headerDist = twips(mg, "header", -1); s.footerDist = twips(mg, "footer", -1);
     }
@@ -315,10 +323,10 @@ inline SectInfo sectInfo(const QString &xml) {
     const QString cl = cols.match(xml).captured(0);
     if (!cl.isEmpty()) {
         const auto a = num2.match(cl), b = space.match(cl);
-        if (a.hasMatch()) s.cols = qBound(1, a.captured(1).toInt(), 6);
+        if (a.hasMatch()) s.cols = qBound(1, a.captured(1).toInt(), 45);
         static const QRegularExpression sep("w:sep=\"(1|true|on)\""), equal("w:equalWidth=\"(0|false|off)\"");
         s.sep = sep.match(cl).hasMatch();
-        if (equal.match(cl).hasMatch() && !s.colW.isEmpty()) s.cols = qBound(1, int(s.colW.size()), 6);
+        if (equal.match(cl).hasMatch() && !s.colW.isEmpty()) s.cols = qBound(1, int(s.colW.size()), 45);
         else { s.colW.clear(); s.colGap.clear(); }
         if (b.hasMatch()) {  // quá mức Word cho phép (22 inch): tệp ghi nhầm đơn vị EMU
             const double v = b.captured(1).toDouble();
@@ -336,7 +344,7 @@ inline SectInfo sectInfo(const QString &xml) {
 inline const QChar TOKEN(0x2060);
 
 // Định nghĩa danh sách lấy từ numbering.xml
-struct ListLevel { QString fmt = "decimal", text = "%1."; double left = 36, hanging = 18; int start = 1; bool legal = false; int suff = 0, jc = 0;
+struct ListLevel { QString fmt = "decimal", text = "%1."; double left = 36, hanging = 18; int start = 1; bool legal = false, legacy = false; int suff = 0, jc = 0;  // legacy: đánh số kiểu Word 6
                    int bold = -1, italic = -1; QRgb color = 0; double size = 0; };  // w:rPr của cấp: định dạng riêng của số  // suff: 0 tab, 1 dấu cách, 2 liền; jc: 0 trái, 1 giữa, 2 phải
 struct ListDef {
     QString abs;                  // mã abstractNum: các danh sách chung mã thì đánh số nối tiếp
@@ -348,10 +356,23 @@ struct ListDef {
 struct TableLook {
     bool header = false;  // có hàng tiêu đề: tô xen kẽ tính từ hàng sau
     bool known = false;
+    int valign = 0;               // canh dọc ô do kiểu bảng quy định: 1 giữa, 2 đáy
+    float mar[4] = {-1, -1, -1, -1};  // lề ô của kiểu bảng (pt): trên, dưới, trái, phải; -1: không ghi
     QRgb fill = 0, firstRow = 0, firstCol = 0, lastRow = 0, band = 0, line = 0xff000000, headLine = 0;
     double lineW = 0.5, headW = 0;
     int lines = 63;               // 1 trên, 2 dưới, 4 trái, 8 phải, 16 ngang trong, 32 dọc trong
+    // đường kẻ trên (1), dưới (2) của các hàng tô xen kẽ (band1Horz), như kiểu "Light List"
+    int bandEdges = 0;
+    QRgb bandLine = 0xff000000;
+    float bandEdgeW = 0.5f;
+    bool bandRow(int r) const { return r >= (header ? 1 : 0) && (r - (header ? 1 : 0)) % 2 == 0; }
     int doubles = 0;              // cạnh kẻ đôi, cùng cách đánh bit
+    int dashed = 0, dotted = 0;
+    // nét riêng của từng cạnh, theo thứ tự bit ở trên
+    float sideW[6] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+    QRgb sideC[6] = {0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000};
+    // chỗ (pt) mà đường kẻ ngang chiếm thêm trong chiều cao hàng, như Word
+    double edgeW(int bit) const { return lines & bit ? sideW[qCountTrailingZeroBits(uint(bit))] * (doubles & bit ? 3 : 1) : 0; }
 };
 
 struct Block {
@@ -397,14 +418,18 @@ struct Block {
 struct HfPart {  // một phần đầu hoặc cuối trang của tệp, dùng để hiển thị đúng theo từng trang
     QVector<Para> paras;
     bool watermark = false;
+    bool framed = false;     // chân trang có đoạn trong khung (nổi, không chiếm chỗ như Word):
+    QVector<Para> flow;      // chỉ các đoạn ngoài khung mới đẩy thân bài
     std::shared_ptr<const struct Doc> rich;  // có ảnh, bảng, hình: dàn như một tài liệu nhỏ
 };
 
 struct PageSetup {
     double w = 595.3, h = 841.9, left = 72, right = 72, top = 72, bottom = 72;  // A4
     double textW() const { return w - left - right; }
-    double colW() const { return (textW() - 36.0 * (columns - 1)) / columns; }
     int columns = 1;
+    double columnSpace = 36;  // khoảng cách giữa các cột (point), theo w:cols w:space
+    double colW() const { return (textW() - columnSpace * (columns - 1)) / columns; }
+    bool fixedTop = false, fixedBottom = false;  // lề âm trong tệp: đầu/chân trang cao mấy cũng không đẩy thân bài
     bool lineNumbers = false, border = false;
     bool lineNumbersRun = false;               // số dòng đánh liên tục qua các trang (w:restart="continuous")
     int lineNumberStart = 0, lineNumberBy = 1;  // bắt đầu (w:start) và bước hiện số (w:countBy)
@@ -430,6 +455,14 @@ struct Comment {
     QVector<int> with;  // bình luận khác cùng vùng (thường là câu trả lời): mở và đóng cùng bình luận này
 };
 
+// phần chủ đề của tệp: thường là theme1.xml nhưng có công cụ đặt tên khác (theme.xml)
+inline QByteArray themeOf(const QHash<QString, QByteArray> &z) {
+    const auto it = z.constFind(QStringLiteral("word/theme/theme1.xml"));
+    if (it != z.cend()) return *it;
+    for (auto k = z.cbegin(); k != z.cend(); ++k)
+        if (k.key().startsWith(QLatin1String("word/theme/theme")) && k.key().endsWith(QLatin1String(".xml"))) return k.value();
+    return {};
+}
 struct Doc {
     QVector<Comment> comments;
     QVector<CharFmt> formats{CharFmt()};
@@ -452,7 +485,9 @@ struct Doc {
     QStringList styleRefs;           // kiểu mà trường STYLEREF trong đầu/cuối trang trỏ tới (U+E100 + thứ tự)
     bool evenOdd = false;
     bool keepBreakSpace = false;  // chế độ tương thích cũ (dưới Word 2013): sau ngắt trang vẫn giữ khoảng trước
+    bool shrinkSpaces = false;    // Word 2013+ (chế độ 15): dòng căn đều được ép hẹp dấu cách để vừa thêm một từ
     bool sumSpacing = false;  // tệp kiểu cũ (doNotUseHTMLParagraphAutoSpacing): cộng cả giãn sau lẫn giãn trước
+    bool endAtSect = false;  // chú thích cuối đặt ở cuối từng phân đoạn
     bool mirrorMargins = false;  // lề đối xứng: trang chẵn đổi chỗ lề trái, phải
     double headerDist = 35.4, footerDist = 35.4;
     bool tracking = false;                      // đang theo dõi thay đổi
@@ -477,6 +512,10 @@ struct Doc {
     QString finalPgNum;           // w:pgNumType của phân đoạn cuối do người dùng đặt
     QString finalType;            // w:type của phân đoạn cuối ("continuous"/"nextPage") do người dùng đặt
     QMap<int, QString> notes;     // cước chú: mã -> chữ
+    // định dạng từng đoạn chữ trong cước chú (đậm, nghiêng, cỡ...), chỉ để hiển thị; noteSrc: nội dung lúc đọc
+    QMap<int, QVector<QPair<QPair<int, int>, CharFmt>>> noteRuns;
+    QMap<int, QString> noteSrc;
+    QMap<int, int> noteAlign;  // canh đoạn đầu của cước chú (0 trái, 1 giữa, 2 phải, 3 đều)
     QMap<int, QPair<QString, double>> noteLook;  // phông, cỡ chữ của từng cước chú theo kiểu của tệp (chỉ để hiển thị)
     QMap<int, double> noteSpace;  // khoảng cách trước + sau (pt) của đoạn cước chú
     QMap<int, QString> noteRaw;   // XML gốc của cước chú chưa sửa

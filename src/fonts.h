@@ -7,3 +7,5 @@ void substituteFonts(const QByteArray &fontTable, const QByteArray &styles, cons
 
 // Phông thay thế thấp hơn phông gốc thì dòng bị dồn lại: hệ số nhân chiều cao dòng (1 khi không cần).
 double lineFactor(const QString &family);
+// Phông thế cần thu ngang cho đúng bề rộng phông gốc
+void fitWidth(class QFont &f);

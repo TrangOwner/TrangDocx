@@ -52,6 +52,7 @@ MainWindow::MainWindow() {
     statusBar()->addPermanentWidget(zoomSlider);
     statusBar()->addPermanentWidget(zl);
     connect(zoomSlider, &QSlider::valueChanged, this, [this, zl](int z) { zl->setText(QString::number(z) + "%"); ed->setZoom(z / 100.0); });
+    connect(ed, &Editor::zoomRequested, this, [this](int z) { zoomSlider->setValue(z); });  // thanh trượt tự chặn 50–200%
 
     auto key = [this](const QKeySequence &k, std::function<void()> fn) {
         auto *a = new QAction(this);

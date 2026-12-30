@@ -22,9 +22,14 @@ QString stand(const QString &name, const QString &family, const QSet<QString> &h
         return false;
     };
     if (has({"verdana"})) return pick({"DejaVu Sans", "Liberation Sans"});  // cùng người vẽ, bề rộng gần khớp
+    if (n.startsWith(QLatin1String("aptos")) && !has({"mono", "serif", "slab", "narrow"})) return pick({"Liberation Sans", "Arial"});
+    // Noto Sans và Open Sans cùng một bộ nét, cùng bề rộng và chiều cao dòng: thiếu cái này thì lấy cái kia
+    if (n.startsWith(QLatin1String("noto sans")) || n.startsWith(QLatin1String("open sans")))
+        if (const QString near = pick({"Noto Sans", "Open Sans"}); !near.isEmpty()) return near;
     if (has({"comic sans"})) return pick({"Comic Relief", "Comic Neue", "Liberation Sans"});
     if (has({"century gothic", "avant garde"})) return pick({"TeX Gyre Adventor", "Liberation Sans"});
     if (has({"book antiqua", "palatino"})) return pick({"TeX Gyre Pagella", "Liberation Serif"});
+    if (has({"georgia"})) return pick({"Gelasio", "Liberation Serif", "DejaVu Serif"});
     if (has({"bookman"})) return pick({"TeX Gyre Bonum", "DejaVu Serif"});
     if (has({"schoolbook"})) return pick({"TeX Gyre Schola", "DejaVu Serif"});
     if (has({"arial narrow", "helvetica narrow"})) return pick({"Liberation Sans Narrow", "Liberation Sans"});
@@ -45,7 +50,7 @@ double windowsLine(const QString &name) {
         {"gill sans mt", 1.163}, {"arial black", 1.410}, {"franklin gothic book", 1.133}, {"lucida sans unicode", 1.536}, {"lucida sans", 1.165},
         {"calibri", 1.221}, {"calibri light", 1.221}, {"cambria", 1.172}, {"consolas", 1.171}, {"candara", 1.221}, {"corbel", 1.221},
         {"constantia", 1.221}, {"arial", 1.150}, {"arial narrow", 1.148}, {"helvetica", 1.150}, {"times new roman", 1.150},
-        {"courier new", 1.133}, {"century", 1.200}, {"lato", 1.200}, {"open sans", 1.362}, {"roboto", 1.172}, {"montserrat", 1.219}};
+        {"courier new", 1.133}, {"century", 1.200}, {"lato", 1.200}, {"open sans", 1.362}, {"aptos", 1.226}, {"aptos display", 1.226}, {"roboto", 1.172}, {"montserrat", 1.219}};
     return table.value(name.toLower(), 0);
 }
 QHash<QString, double> factors;  // chỉ chứa phông đang bị thay
@@ -61,8 +66,23 @@ double measuredFactor(const QString &face, double word) {
 }
 }  // namespace
 
+// Aptos Display chưa cài: thu ngang phông thế cho đúng bề rộng (Aptos thường thì Liberation Sans đã đủ sát, đo trên 459 tệp)
+void fitWidth(QFont &f) {
+    const QString family = f.family();
+    if (!family.startsWith(QLatin1String("Aptos"), Qt::CaseInsensitive) || QFontDatabase::hasFamily(family)) return;
+    if (family.compare(QLatin1String("Aptos Display"), Qt::CaseInsensitive) == 0) f.setStretch(94);
+}
+
 double lineFactor(const QString &family) {
     const QString key = family.toLower();
+    if (!factors.contains(key) && (key == QLatin1String("aptos") || key == QLatin1String("aptos display")) && !QFontDatabase::hasFamily(family)) {
+        static const double aptos = [] {
+            QFont f("Aptos");
+            const QStringList to = QFont::substitutes(f.family());
+            return to.isEmpty() ? 1.0 : measuredFactor(to.first(), 1.226);
+        }();
+        return aptos;
+    }
 #ifdef Q_OS_WIN
     // Windows: phông có sẵn trên máy nhưng Qt vẫn có thể đo dòng thấp hơn Word (thiếu khoảng hở dòng)
     if (!factors.contains(key)) {
@@ -112,13 +132,16 @@ void substituteFonts(const QByteArray &fontTable, const QByteArray &styles, cons
         // phông thiếu có ghi tên thay thế (w:altName) thì Word dùng tên đó
         const QString other = alts.value(it.key());
         // chỉ theo tên thay thế khi có đúng phông đó hoặc bản cùng bề rộng (Calibri, Cambria)
-        const bool known = !other.isEmpty() && (have.contains(other.toLower()) || other.startsWith("Calibri", Qt::CaseInsensitive) || other.startsWith("Cambria", Qt::CaseInsensitive));
-        const QString face = known ? other : it.key();
+        const bool listed = it.key().contains(QLatin1Char(';'));  // altName của loại tệp này thường sai
+        const bool known = !listed && !other.isEmpty() && (have.contains(other.toLower()) || other.startsWith("Calibri", Qt::CaseInsensitive) || other.startsWith("Cambria", Qt::CaseInsensitive));
+        QString face = known ? other : it.key();
+        // tên kiểu "Liberation Serif;Times New Roman" (tệp do trình khác xuất): lấy phông đầu tiên trong danh sách
+        if (listed) face = face.section(QLatin1Char(';'), 0, 0).trimmed();
         // "Calibri Light" và các biến thể không có bản riêng: dùng Carlito, cùng bề rộng hơn hẳn phông chót
         const QString twin = face.startsWith("Cambria", Qt::CaseInsensitive) ? "Caladea" : face.startsWith("Calibri", Qt::CaseInsensitive) ? "Carlito" : QString();
-        const QString to = have.contains(face.toLower()) ? face : have.contains(twin.toLower()) ? twin : stand(face, it.value(), have);
+        const QString to = have.contains(face.toLower()) ? face : have.contains(twin.toLower()) ? twin : stand(listed ? it.key() : face, it.value(), have);
         if (to.isEmpty()) continue;
-        QFont::insertSubstitution(it.key(), to);
+                QFont::insertSubstitution(it.key(), to);
         const double factor = measuredFactor(to, windowsLine(face));
         if (factor != 1.0) factors.insert(it.key().toLower(), factor);
     }

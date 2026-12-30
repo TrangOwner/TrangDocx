@@ -550,6 +550,30 @@ private slots:
         QApplication::sendEvent(e, &rep);
         QCOMPARE(p(0).text, QString("tiếng ViệT"));
     }
+    void ctrlWheelZooms() {
+        MainWindow w;
+        w.resize(1200, 800);
+        w.show();
+        Editor *e = w.findChild<Editor *>();
+        QSlider *z = nullptr;
+        for (QSlider *s : w.findChildren<QSlider *>())
+            if (s->maximum() == 200) z = s;
+        QVERIFY(e && z);
+        auto wheel = [&](int delta, Qt::KeyboardModifiers m) {
+            QWheelEvent ev(QPointF(100, 100), e->viewport()->mapToGlobal(QPointF(100, 100)), QPoint(), QPoint(0, delta), Qt::NoButton, m, Qt::NoScrollPhase, false);
+            QApplication::sendEvent(e->viewport(), &ev);
+        };
+        wheel(120, Qt::ControlModifier);
+        QCOMPARE(z->value(), 110);
+        wheel(-240, Qt::ControlModifier);
+        QCOMPARE(z->value(), 90);
+        wheel(60, Qt::ControlModifier);  // bàn di chuột gửi từng phần nấc
+        QCOMPARE(z->value(), 90);
+        wheel(60, Qt::ControlModifier);
+        QCOMPARE(z->value(), 100);
+        wheel(120, Qt::NoModifier);
+        QCOMPARE(z->value(), 100);
+    }
     void compositionStaysInCell() {
         Editor *ed = w.editor();
         ed->selectAll(); key(Qt::Key_Delete);

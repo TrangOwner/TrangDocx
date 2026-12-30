@@ -25,6 +25,10 @@ QImage cropped(const QImage &img, const QDomElement &srcRect);  // a:srcRect: ph
 std::shared_ptr<Embed> makeEmbed(const QString &raw, const CharFmt &base, double avail, const ImageSource &images = {}, const VectorSource &vectors = {},
                                  const QHash<QString, StyleDef> *styles = nullptr);
 // Chữ có định dạng bên trong hộp chữ, hình khối; vẽ vào khung rect (đơn vị dàn trang). false: không có.
+double textBoxFitHeight(const QString &origRun, const CharFmt &base, double width, const QHash<QString, StyleDef> *styles);
+// Bề rộng mà hộp chữ tự giãn (a:spAutoFit) theo chiều ngang cần: chữ ngang không ngắt dòng (wrap="none") hoặc chữ dọc
+// (khi đó height là chiều cao hộp); 0 nếu hộp rộng cố định.
+double textBoxFitWidth(const QString &origRun, const CharFmt &base, double height, const QHash<QString, StyleDef> *styles);
 bool drawTextBox(QPainter &g, const QString &origRun, const CharFmt &base, const QRectF &rect, const QHash<QString, StyleDef> *styles = nullptr);
 bool isEmbed(const QString &raw);
 // Số trang đang vẽ, cho trường PAGE/NUMPAGES nằm trong hộp chữ của đầu/chân trang (0: giữ giá trị lưu trong tệp)

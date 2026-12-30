@@ -209,6 +209,7 @@ void shape(Ctx &c, const QDomElement &wsp, const Box &b, const QBrush &groupFill
     if (font.isValid()) base.color = font.rgb();
     g.save();
     orient(g, b, false);
+    setBoxTheme(c.src.theme);
     textBoxIn(g, wsp, base, textRect.isValid() ? textRect : b.r, &c.src.image, &c.src.styles);
     g.restore();
 }
@@ -614,6 +615,12 @@ void vmlOne(Ctx &c, const QDomElement &e, const QDomElement &pict, const QRectF 
         base.bold = base.italic = base.underline = false;
         base.color = 0;
         QRectF area = r;
+        // xoay 180 độ kèm lật ngang (khung số trang có sẵn của Word) thực ra là lật dọc: Word vẫn để chữ đứng thẳng
+        if (std::fabs(std::fabs(rot) - 180) < 0.5 && flip.contains('x') && !flip.contains('y')) {
+            g.translate(r.center());
+            g.rotate(-rot);
+            g.translate(-r.center());
+        }
         if (bs.value("layout-flow").startsWith("vertical") || bs.contains("mso-layout-flow-alt")) {
             const bool up = bs.value("mso-layout-flow-alt") == "bottom-to-top";
             g.translate(r.center());
@@ -621,6 +628,7 @@ void vmlOne(Ctx &c, const QDomElement &e, const QDomElement &pict, const QRectF 
             area = QRectF(-r.height() / 2, -r.width() / 2, r.height(), r.width());
         }
         // textBoxIn dùng lề mặc định 7.2 / 3.6 point; bù phần chênh so với inset của VML
+        setBoxTheme(c.src.theme);
         textBoxIn(g, box, base, area.adjusted((l - 7.2) * K, (t - 3.6) * K, (7.2 - rr) * K, (3.6 - bb) * K), &c.src.image, &c.src.styles);
     }
     g.restore();
