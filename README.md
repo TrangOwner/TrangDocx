@@ -1,3 +1,29 @@
+**Có gì mới trong v0.9.4**
+
+Tính năng
+Giữ Ctrl và lăn chuột để phóng to, thu nhỏ.
+Sửa lệch dòng, lệch trang
+Văn bản căn đều của Word 2013 trở lên được ép hẹp dấu cách như Word.
+Chân trang có số trang đặt trong khung không còn chiếm mất một dòng của thân bài.
+Bớt trang trắng thừa: dấu ngắt trang ngay trước ngắt phần, trang trống sau bảng và khối chữ ký.
+Đầu trang có logo bên trái: chữ căn bằng tab không còn bị rớt dòng.
+Danh sách đánh số có thụt dòng đầu riêng (hay gặp ở hợp đồng) không còn lệch ra giữa trang.
+Bảng
+Cột tự nới khi từ bị gãy giữa chừng; hàng tiêu đề lặp lại khi sang cột.
+Sửa bảng lồng, ảnh trong ô, kiểu bảng, viền.
+Khác
+Cước chú có định dạng, cước chú theo từng cột.
+Đầu, chân trang có bảng lồng và công thức.
+Hình bọc chữ, hình neo nổi, hộp chữ kiểu cũ, ảnh nền trang khi xuất PDF.
+Bảng số liệu dưới biểu đồ, trục phụ.
+Mục lục theo ngôn ngữ của tệp.
+Lỗi còn lại
+Chưa vẽ nội dung nhúng kiểu `altChunk`; chưa tự ngắt từ bằng gạch nối.
+Văn bản tiếng Trung: lưới dòng, lưới ký tự, ép dấu câu chưa giống Word.
+WordArt uốn cong chưa vẽ đúng.
+Bảng nổi trong đầu, chân trang; bảng trong cước chú; hàng có bảng lồng không cắt được qua trang.
+Phông Aptos phải thay phông nên có thể lệch dòng.
+
 ## Có gì mới trong v0.9.3
 
 - Sửa lỗi gõ tiếng Việt trong bảng: chữ bị chép sang ô khác hoặc kẹt không gõ được.
